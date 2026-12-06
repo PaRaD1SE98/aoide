@@ -42,13 +42,23 @@ pub struct Config {
     pub mute_while_recording: bool,
     /// 默认麦克风是蓝牙耳机时，改用电脑内置的麦克风录音，耳机不切到通话模式（仅 macOS）
     pub builtin_mic_for_bluetooth: bool,
-    /// 启用 LLM 润色（未填 API Base 时自动跳过）
+    /// 启用 LLM 润色（没配置 LLM 时自动跳过）
     pub polish: bool,
+    /// LLM 的调用方式："api" 为 OpenAI 格式 API；"claude" / "codex" / "antigravity" 为本机的命令行工具，
+    /// 用它们已登录的账号（订阅额度），不按 token 另外计费（见 cli.rs）
+    pub llm_source: String,
+    /// 用 Claude Code 时的模型（--model，如 sonnet、haiku）；留空用它的默认模型。
+    /// 评测里 sonnet 调低思考强度后和 haiku 一样快，而 haiku 润色时会擅自翻译（见 vocab_eval.rs）
+    pub claude_model: String,
+    /// 用 Codex 时的模型（--model）；留空用它的默认模型
+    pub codex_model: String,
+    /// 用 Antigravity 时的模型（--model，可用的见 agy models）；留空用它的默认模型
+    pub antigravity_model: String,
     /// OpenAI 格式 API base，如 https://api.openai.com/v1
     pub polish_api: String,
     pub polish_api_key: String,
     pub polish_model: String,
-    /// 通过 API 参数（reasoning_effort 等）关闭推理模型的思考过程，降低延迟
+    /// 让模型不思考或尽量少思考，降低延迟：API 用 reasoning_effort 等参数，命令行工具把思考强度调到最低
     pub polish_no_think: bool,
     /// 短于此字符数（去空格）跳过润色直接输出
     pub polish_min_chars: usize,
@@ -64,7 +74,7 @@ pub struct Config {
     pub insert_min_seconds: u32,
     /// 转写结果短于此字符数（去空格）时不走 LLM 插入，直接粘贴
     pub insert_min_chars: usize,
-    /// 用词库纠正识别结果：高置信度的误识别直接替换，其余相关词条交给 LLM
+    /// 用词库纠正识别结果：可疑的地方交给 LLM 逐处结合上下文判断，只改它判定为识别错误的（需要配置 LLM）
     pub vocab_enabled: bool,
     /// 用户手动修改识别结果时，自动把纠正的词存入词库
     pub learn_from_edits: bool,
@@ -128,6 +138,10 @@ impl Default for Config {
             polish_api: String::new(),
             polish_api_key: String::new(),
             polish_model: String::new(),
+            llm_source: "api".into(),
+            claude_model: String::new(),
+            codex_model: String::new(),
+            antigravity_model: String::new(),
             polish_no_think: true,
             polish_min_chars: 12,
             polish_min_seconds: 10,
@@ -218,6 +232,11 @@ fn config_file() -> PathBuf {
 }
 
 impl Config {
+    /// LLM 配置好了没有：选了命令行工具，或者填了 API 地址
+    pub fn llm_ready(&self) -> bool {
+        crate::cli::Tool::of(self).is_some() || !self.polish_api.trim().is_empty()
+    }
+
     pub fn load() -> Self {
         let mut cfg: Config = std::fs::read_to_string(config_file())
             .ok()

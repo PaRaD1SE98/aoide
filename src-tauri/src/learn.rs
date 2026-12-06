@@ -236,7 +236,7 @@ pub(crate) enum Mode {
 
 impl Mode {
     fn of(cfg: &Config) -> Mode {
-        if cfg.polish_api.trim().is_empty() {
+        if !cfg.llm_ready() {
             return Mode::Mechanical;
         }
         match cfg.learn_mode.as_str() {
@@ -390,7 +390,7 @@ fn tokens(chars: &[char]) -> Vec<(usize, usize)> {
     out
 }
 
-fn jieba() -> &'static jieba_rs::Jieba {
+pub(crate) fn jieba() -> &'static jieba_rs::Jieba {
     static J: OnceLock<jieba_rs::Jieba> = OnceLock::new();
     J.get_or_init(jieba_rs::Jieba::new)
 }

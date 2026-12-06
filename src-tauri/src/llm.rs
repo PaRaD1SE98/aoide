@@ -1,8 +1,9 @@
-//! LLM 润色 / 修订：调用 OpenAI 格式 API
+//! LLM 润色 / 修订：调用 OpenAI 格式 API，或本机的命令行工具（Claude Code、Codex，见 cli.rs）
 
 use crate::config::Config;
 use serde_json::{json, Value};
 use crate::screen::Shot;
+use crate::vocab::Suspect;
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -139,12 +140,31 @@ fn with_earlier(prompt: String, earlier: &[String]) -> String {
     format!("{prompt}\n\n{}", EARLIER_PROMPT.replace("{earlier}", &lines.join("\n")))
 }
 
-/// 词库纠正提示词：识别结果较短、不值得整段润色时，只按词库修正误识别的词
-const CORRECT_PROMPT: &str = r#"Below is a speech recognition result. Using only the user vocabulary, fix words in it that were misrecognized, and leave everything else (punctuation, tone and wording included) exactly as it is. If nothing needs fixing, output the text unchanged. Output only the result, with no explanation, quotes or labels.
+/// 词库检查提示词（见 check_spots）：{text} 为标出了可疑位置的识别结果，{spots} 为各处的候选词。
+/// 让模型逐处给出结论，而不是把词库附在润色的提示词里：后一种做法下模型会把词条当成替换表，
+/// 见到「AI」就换成词条里的「agent」，说明写得再清楚也没用。
+/// 提示词里的例子不要用评测集（vocab_eval.rs）里的词，改了之后要跑评测
+const CHECK_PROMPT: &str = r#"Below is a speech recognition transcript. Some spots are marked like [[1: word]]. The recognizer may have written the wrong word there: for each spot, the list under the transcript gives the word this user turned out to mean on an earlier occasion when the recognizer wrote something like it.
+
+That earlier occasion proves nothing about this one. Most marked words are simply what the user said. For each spot, read its sentence and decide:
+- keep: the marked word is a real word and the sentence makes sense with it, used the way people normally use that word. A candidate that would also fit is not a reason to change: when both make sense, keep. The marked text can be part of a longer word or phrase ("全线" in "全线上涨", "Java" in "JavaScript"): judge that whole word, and keep it when it is a normal one.
+- the candidate: the marked text is not a real word or name (a garbled spelling, or a transliteration of the candidate, like "get hub" for "GitHub" or "派森" for "Python"), or it is a real word that makes no sense in this sentence while the candidate is exactly what belongs there ("the bug is in the off module" means auth; "我没有这个文件的全线" means 权限).
+
+Output one line per spot and nothing else, in four parts separated by " | ":
+- the number;
+- the whole word or phrase the spot belongs to, copied exactly as transcribed;
+- "normal" if that is a real word or phrase that makes sense in its sentence, "odd" if it is not;
+- "keep" when it is normal; when it is odd, the candidate word exactly as listed (or "keep" if the candidate does not fit either).
+For example:
+1 | 股市全线上涨 | normal | keep
+2 | 推到 get hub 上 | odd | GitHub
 
 <transcript>
 {text}
-</transcript>"#;
+</transcript>
+
+Spots:
+{spots}"#;
 
 /// 从用户的修改中学词条（见 learn.rs）：{task} 为 REVIEW_TASK（本地比对找到的候选交给 LLM 把关）
 /// 或 EXTRACT_TASK（整段修改交给 LLM 找）。LLM 逐处标注是识别错误（error）还是用户改了内容（edit），
@@ -243,17 +263,9 @@ impl<'a> Api<'a> {
 
     /// 标准 chat 接口；no_think 时附带关闭思考的参数（见 NO_THINK_LEVELS）。
     /// max_tokens 取上下文减去 prompt 估算后的全部余量（思考 token 也计入其中）；
-    /// 中文按 1 token/字 保守估算 prompt 占用
-    fn call(&self, prompt: &str) -> Result<String, String> {
-        self.call_with(None, prompt)
-    }
-
-    /// system：附加的说明（如用户词库），作为 system 消息发送，不影响用户自定义的提示词
-    fn call_with(&self, system: Option<&str>, prompt: &str) -> Result<String, String> {
-        self.call_with_screen(system, prompt, None)
-    }
-
-    /// 同 call_with，可附一张屏幕截图（见 screen.rs）：截图和 SCREEN_PROMPT 一起放进 user 消息。
+    /// 中文按 1 token/字 保守估算 prompt 占用。
+    /// system：附加的说明（输出风格），作为 system 消息发送，不影响用户自定义的提示词。
+    /// 可附一张屏幕截图（见 screen.rs）：截图和 SCREEN_PROMPT 一起放进 user 消息。
     /// 模型不支持图片（请求被拒）时去掉截图重试，并记住这个模型，之后不再发
     fn call_with_screen(&self, system: Option<&str>, prompt: &str, screen: Option<&Shot>) -> Result<String, String> {
         let cache_key = format!("{}|{}", self.base, self.model);
@@ -330,6 +342,48 @@ impl<'a> Api<'a> {
     }
 }
 
+/// 向 LLM 发一次请求，返回它输出的文字。按设置走 OpenAI 格式 API，或本机的命令行工具（见 cli.rs）。
+/// system：附加的说明（输出风格）；screen：屏幕上下文的截图
+fn ask(cfg: &Config, system: Option<&str>, prompt: &str, screen: Option<&Shot>) -> Result<String, String> {
+    match crate::cli::Tool::of(cfg) {
+        Some(tool) => {
+            let screen = screen.filter(|_| tool.takes_images());
+            let prompt = if screen.is_some() { format!("{prompt}\n\n{SCREEN_PROMPT}") } else { prompt.to_string() };
+            crate::cli::ask(tool, system, &prompt, screen, cfg).map(|out| strip_think(&out))
+        }
+        None => Api::from(cfg)?.call_with_screen(system, prompt, screen),
+    }
+}
+
+/// 评测用的配置：本机的配置，EVAL_LLM（api / claude / codex）和 EVAL_MODEL 可以临时换调用方式和模型
+#[cfg(test)]
+pub fn eval_config() -> Config {
+    let mut cfg = Config::load();
+    if let Ok(source) = std::env::var("EVAL_LLM") {
+        cfg.llm_source = source;
+    }
+    if let Ok(model) = std::env::var("EVAL_MODEL") {
+        match cfg.llm_source.as_str() {
+            "claude" => cfg.claude_model = model,
+            "codex" => cfg.codex_model = model,
+            "antigravity" => cfg.antigravity_model = model,
+            _ => cfg.polish_model = model,
+        }
+    }
+    cfg
+}
+
+/// 现在用的是哪个 LLM（评测时打印）
+#[cfg(test)]
+pub fn describe(cfg: &Config) -> String {
+    match cfg.llm_source.as_str() {
+        "claude" => format!("Claude Code, model {:?}", cfg.claude_model),
+        "codex" => format!("Codex, model {:?}", cfg.codex_model),
+        "antigravity" => format!("Antigravity, model {:?}", cfg.antigravity_model),
+        _ => format!("API, model {}", cfg.polish_model),
+    }
+}
+
 /// 有些服务端把思考过程内联在 content 里
 fn strip_think(s: &str) -> String {
     let mut out = s.to_string();
@@ -351,24 +405,19 @@ fn prompt_or_default<'a>(custom: &'a str, default: &'a str) -> &'a str {
     }
 }
 
-/// 写文字的任务（润色、插入、修订、翻译）的 system 消息：输出风格，后面接相关的用户词库
-fn style_system(glossary: Option<&str>, cfg: &Config) -> String {
-    let style = prompt_or_default(&cfg.style_prompt, STYLE_PROMPT);
-    match glossary {
-        Some(g) => format!("{style}\n\n{g}"),
-        None => style.to_string(),
-    }
+/// 写文字的任务（润色、插入、修订、翻译）的 system 消息：输出风格
+fn style_system(cfg: &Config) -> &str {
+    prompt_or_default(&cfg.style_prompt, STYLE_PROMPT)
 }
 
 /// 根据光标前后文，把口述内容整理成要插入光标处的文字；调用失败返回 Err，由调用方决定回退。
-/// earlier：连续短语音时之前几次的识别结果（见 EARLIER_PROMPT）；glossary：相关的用户词库（见 vocab::glossary）
+/// earlier：连续短语音时之前几次的识别结果（见 EARLIER_PROMPT）
 pub fn insert_text(
     text: &str,
     before: &str,
     after: &str,
     earlier: &[String],
     screen: Option<&Shot>,
-    glossary: Option<&str>,
     cfg: &Config,
 ) -> Result<String, String> {
     let prompt = prompt_or_default(&cfg.insert_prompt, INSERT_PROMPT)
@@ -376,7 +425,7 @@ pub fn insert_text(
         .replace("{after}", after)
         .replace("{text}", text);
     let prompt = with_earlier(prompt, earlier);
-    let out = Api::from(cfg)?.call_with_screen(Some(&style_system(glossary, cfg)), &prompt, screen)?;
+    let out = ask(cfg, Some(style_system(cfg)), &prompt, screen)?;
     let out = strip_context_echo(&out, before, after);
     if out.is_empty() {
         return Err("empty insertion".into());
@@ -456,45 +505,88 @@ pub fn fit_spacing(text: &str, before: &str, after: &str) -> String {
 
 /// 润色转录文本；调用失败返回 Err，由调用方决定回退。earlier：连续短语音时之前几次的识别结果（见 EARLIER_PROMPT）；
 /// screen：屏幕上下文的截图（见 screen.rs）
-pub fn polish_text(text: &str, earlier: &[String], screen: Option<&Shot>, glossary: Option<&str>, cfg: &Config) -> Result<String, String> {
+pub fn polish_text(text: &str, earlier: &[String], screen: Option<&Shot>, cfg: &Config) -> Result<String, String> {
     if text.trim().is_empty() {
         return Ok(text.to_string());
     }
     let prompt = with_earlier(prompt_or_default(&cfg.polish_prompt, POLISH_PROMPT).replace("{text}", text), earlier);
-    Api::from(cfg)?.call_with_screen(Some(&style_system(glossary, cfg)), &prompt, screen)
+    ask(cfg, Some(style_system(cfg)), &prompt, screen)
 }
 
 /// 把转写结果翻译成 language；调用失败返回 Err。screen：屏幕上下文的截图（见 screen.rs）
-pub fn translate_text(text: &str, language: &str, screen: Option<&Shot>, glossary: Option<&str>, cfg: &Config) -> Result<String, String> {
+pub fn translate_text(text: &str, language: &str, screen: Option<&Shot>, cfg: &Config) -> Result<String, String> {
     if text.trim().is_empty() {
         return Ok(String::new());
     }
     let prompt = prompt_or_default(&cfg.translate_prompt, TRANSLATE_PROMPT)
         .replace("{language}", language.trim())
         .replace("{text}", text);
-    Api::from(cfg)?.call_with_screen(Some(&style_system(glossary, cfg)), &prompt, screen)
+    ask(cfg, Some(style_system(cfg)), &prompt, screen)
 }
 
 /// 根据口述指令修改选中文本。screen：屏幕上下文的截图（见 screen.rs）
-pub fn revise_text(original: &str, instruction: &str, screen: Option<&Shot>, glossary: Option<&str>, cfg: &Config) -> Result<String, String> {
+pub fn revise_text(original: &str, instruction: &str, screen: Option<&Shot>, cfg: &Config) -> Result<String, String> {
     if instruction.trim().is_empty() {
         return Ok(original.to_string());
     }
     let prompt = prompt_or_default(&cfg.revise_prompt, REVISE_PROMPT)
         .replace("{original}", original)
         .replace("{instruction}", instruction);
-    Api::from(cfg)?.call_with_screen(Some(&style_system(glossary, cfg)), &prompt, screen)
+    ask(cfg, Some(style_system(cfg)), &prompt, screen)
 }
 
-/// 只按词库修正误识别的词，其余一字不改；结果和原文长度相差太多时视为模型改写过头，返回原文
-pub fn correct_terms(text: &str, glossary: &str, cfg: &Config) -> Result<String, String> {
-    let out = Api::from(cfg)?.call_with(Some(glossary), &CORRECT_PROMPT.replace("{text}", text))?;
-    let (a, b) = (text.chars().count() as f32, out.chars().count() as f32);
-    if b < a * 0.5 || b > a * 1.5 + 8.0 {
-        log::warn!("Term correction rejected (changed too much): {out}");
-        return Ok(text.to_string());
+/// 词库检查：suspects 是识别结果里可疑的地方（见 vocab::find_suspects），让 LLM 逐处结合上下文判断是不是识别错误。
+/// 返回和 suspects 一一对应的结论：Some(正确写法) 为该改，None 为保留。没给结论、答非所问的都按保留
+pub fn check_spots(text: &str, suspects: &[Suspect], cfg: &Config) -> Result<Vec<Option<String>>, String> {
+    let prompt = CHECK_PROMPT.replace("{text}", &mark_spots(text, suspects)).replace("{spots}", &list_spots(suspects));
+    let answer = ask(cfg, None, &prompt, None)?;
+    // 评测时设 EVAL_DEBUG=1 可以看到模型逐处的回答
+    #[cfg(test)]
+    if std::env::var("EVAL_DEBUG").is_ok() {
+        println!("--- {}\n{answer}", mark_spots(text, suspects));
     }
-    Ok(out)
+    Ok(parse_choices(&answer, suspects))
+}
+
+/// 在识别结果里标出可疑的地方：[[编号: 原文]]
+fn mark_spots(text: &str, suspects: &[Suspect]) -> String {
+    let mut out = String::new();
+    let mut at = 0;
+    for (i, s) in suspects.iter().enumerate() {
+        out.push_str(&text[at..s.range.start]);
+        out.push_str(&format!("[[{}: {}]]", i + 1, s.found));
+        at = s.range.end;
+    }
+    out.push_str(&text[at..]);
+    out
+}
+
+fn list_spots(suspects: &[Suspect]) -> String {
+    let mut out = String::new();
+    for (i, s) in suspects.iter().enumerate() {
+        let options: Vec<String> = s.options.iter().map(|o| format!("\"{o}\"")).collect();
+        out.push_str(&format!("{}. \"{}\": candidate {}\n", i + 1, s.found, options.join(" or ")));
+    }
+    out
+}
+
+/// 解析「编号 | 这一处所在的短语 | normal 或 odd | keep 或候选词」，每行一条。
+/// 只有答的正是这一处的候选词才算该改；模型自己说这个短语正常（normal）却又给了候选词的，按保留。
+/// 让它先抄短语、先说正不正常，是为了让它把这一处读明白再下结论（直接问改不改时错得多，见 vocab_eval.rs）
+fn parse_choices(answer: &str, suspects: &[Suspect]) -> Vec<Option<String>> {
+    let quotes: &[char] = &['"', '\'', '`', '“', '”', '‘', '’', '「', '」', '*'];
+    let mut out = vec![None; suspects.len()];
+    for line in answer.lines() {
+        let (Some((number, _)), Some((_, choice))) = (line.split_once('|'), line.rsplit_once('|')) else { continue };
+        let digits: String = number.chars().filter(char::is_ascii_digit).collect();
+        let Some(spot) = digits.parse::<usize>().ok().and_then(|n| n.checked_sub(1)).filter(|&i| i < suspects.len()) else { continue };
+        let choice = choice.trim().trim_matches(quotes).trim();
+        if line.split('|').rev().nth(1).is_some_and(|verdict| verdict.trim().trim_matches(quotes).eq_ignore_ascii_case("normal")) {
+            continue;
+        }
+        out[spot] = suspects[spot].options.iter().find(|o| o.eq_ignore_ascii_case(choice)).cloned();
+    }
+    out
 }
 
 /// 让 LLM 从一次修改（old → new）里挑出该学的词条，返回「误识别 → 正确写法」。
@@ -509,7 +601,7 @@ pub fn review_corrections(old: &str, new: &str, candidates: Option<&[(String, St
         None => EXTRACT_TASK.to_string(),
     };
     let prompt = LEARN_PROMPT.replace("{task}", &task).replace("{old}", old).replace("{new}", new);
-    Ok(parse_entries(&Api::from(cfg)?.call(&prompt)?))
+    Ok(parse_entries(&ask(cfg, None, &prompt, None)?))
 }
 
 /// 解析「原文 => 改后 | error/edit」，每行一条，只取标为 error 的；容忍列表符号、编号、引号和其他箭头写法
@@ -560,7 +652,7 @@ NOTE:"), "{p}");
     #[test]
     #[ignore]
     fn insert_with_real_llm() {
-        let cfg = Config::load();
+        let cfg = eval_config();
         let cases = [
             ("明天的会议安排如下：上午十点在三楼会议室，", "请大家准时参加。", "嗯那个下午两点还有一个产品评审会 就在二楼"),
             ("Hi team, I wanted to let you know that ", " so please plan accordingly.", "um the release is uh pushed to next friday"),
@@ -569,7 +661,7 @@ NOTE:"), "{p}");
         ];
         for (before, after, spoken) in cases {
             let start = std::time::Instant::now();
-            match insert_text(spoken, before, after, &[], None, None, &cfg) {
+            match insert_text(spoken, before, after, &[], None, &cfg) {
                 Ok(insert) => println!("[{:?}] insert={insert:?}\n    result={:?}", start.elapsed(), format!("{before}{insert}{after}")),
                 Err(e) => println!("error: {e}"),
             }
@@ -581,7 +673,7 @@ NOTE:"), "{p}");
     #[test]
     #[ignore]
     fn insert_long_with_real_llm() {
-        let cfg = Config::load();
+        let cfg = eval_config();
         let before = "语音翻译结果的那个悬浮窗，它的关闭按钮应该在右上角，现在是贴在标题的右侧了，这个要调整一下。";
         let cases = [
             "呃然后这次有新的需要优化的地方，就是我们的LLM润色，我感觉它仅仅是去掉了语气词，然后可能改掉了一些显而易见的转写错误。但是它并没有把我们说的进行整理。因为像typeless的话，如果我说能够被整理成几个大点，它能够呃自己像写文章一样，就是把我说的能够按照一定的分点格式来整理成一小段格式非常清晰一眼看上去就让人舒适的文档，而不是像普通的转写那样全部都堆在一段里面一大段的文字。帮我看一下其他几个开源替代竞品的润色prompt是怎么写的，跟他们比较一下，看看我们欠缺在哪。另外这些prompt现在默认都是用中文写的，帮我统一改成用英文写",
@@ -589,7 +681,7 @@ NOTE:"), "{p}");
         ];
         for text in cases {
             let start = std::time::Instant::now();
-            match insert_text(text, before, "", &[], None, None, &cfg) {
+            match insert_text(text, before, "", &[], None, &cfg) {
                 Ok(insert) => println!("[{:?}]\n{before}{insert}\n----------", start.elapsed()),
                 Err(e) => println!("error: {e}"),
             }
@@ -601,7 +693,7 @@ NOTE:"), "{p}");
     #[test]
     #[ignore]
     fn polish_with_real_llm() {
-        let cfg = Config::load();
+        let cfg = eval_config();
         let cases = [
             "嗯那个我跟大家同步一下这周的进展啊首先是登录模块已经做完了测试也过了然后支付那边还有两个bug一个是退款的时候金额显示不对还有一个是微信支付偶尔会超时我们打算周四之前修好另外下周要开始做会员系统了设计稿还没出来需要跟设计那边催一下对了还有服务器下个月到期了记得续费",
             "我觉得这个方案整体是可以的但是有几个地方我有点担心就是首先成本方面我们算了一下大概比原来高了百分之三十这个老板那边可能不太好通过然后时间上也比较紧因为我们只有两个人在做这个事情如果再加上测试的话可能要拖到下个月中旬所以我的建议是我们先做一个简化版本把核心功能做出来然后再根据反馈慢慢迭代",
@@ -611,7 +703,7 @@ NOTE:"), "{p}");
         ];
         for text in cases {
             let start = std::time::Instant::now();
-            match polish_text(text, &[], None, None, &cfg) {
+            match polish_text(text, &[], None, &cfg) {
                 Ok(out) => println!("[{:?}]\n{out}\n----------", start.elapsed()),
                 Err(e) => println!("error: {e}"),
             }
@@ -623,7 +715,7 @@ NOTE:"), "{p}");
     #[test]
     #[ignore]
     fn repeat_with_real_llm() {
-        let cfg = Config::load();
+        let cfg = eval_config();
         let cases: [(&str, &[&str]); 5] = [
             ("四维导图怎么画", &["思维到图怎么画"]),
             ("帮我打开get hub", &["帮我打开geitar"]),
@@ -634,7 +726,7 @@ NOTE:"), "{p}");
         for (text, earlier) in cases {
             let earlier: Vec<String> = earlier.iter().map(|s| s.to_string()).collect();
             let start = std::time::Instant::now();
-            let out = polish_text(text, &earlier, None, None, &cfg);
+            let out = polish_text(text, &earlier, None, &cfg);
             println!("[{:?}] {earlier:?} + {text:?}
     -> {out:?}", start.elapsed());
         }
@@ -645,13 +737,13 @@ NOTE:"), "{p}");
     #[test]
     #[ignore]
     fn screen_with_real_llm() {
-        let cfg = Config::load();
+        let cfg = eval_config();
         let img = image::open(std::env::var("SCREEN").expect("set SCREEN")).unwrap().to_rgb8();
         let shot = Shot::from_rgb(img.width(), img.height(), img.into_raw()).unwrap();
         for text in ["我们现在用的是套瑞二加上森斯沃伊斯", "惠斯珀我也试过，但是在CPU上太慢了", "润色用的是杰米尼，对了奥一德的安装包才十几兆"] {
             for screen in [None, Some(&shot)] {
                 let start = std::time::Instant::now();
-                let out = polish_text(text, &[], screen, None, &cfg);
+                let out = polish_text(text, &[], screen, &cfg);
                 println!("[{:?}] screen={} {text:?}
     -> {out:?}", start.elapsed(), screen.is_some());
             }
@@ -663,7 +755,7 @@ NOTE:"), "{p}");
     #[test]
     #[ignore]
     fn translate_with_real_llm() {
-        let cfg = Config::load();
+        let cfg = eval_config();
         let cases = [
             ("嗯那个帮我跟他说一下明天的会议改到下午三点不对是四点然后地点还是在三楼会议室", "English"),
             ("首先把登录页的bug修一下然后更新一下README最后检查一下有没有其他的issue", "English"),
@@ -673,25 +765,19 @@ NOTE:"), "{p}");
         ];
         for (text, language) in cases {
             let start = std::time::Instant::now();
-            match translate_text(text, language, None, None, &cfg) {
+            match translate_text(text, language, None, &cfg) {
                 Ok(out) => println!("[{:?}] -> {language}\n{out}\n----------", start.elapsed()),
                 Err(e) => println!("error: {e}"),
             }
         }
     }
 
-    /// 手动运行（会用本机配置里的 LLM API）：按词库纠正、判断修改是否在纠正识别错误
+    /// 手动运行（会用本机配置里的 LLM API）：判断修改是否在纠正识别错误（按词库纠正的评测见 vocab_eval.rs）
     /// cargo test --lib vocab_with_real_llm -- --ignored --nocapture
     #[test]
     #[ignore]
     fn vocab_with_real_llm() {
-        let cfg = Config::load();
-        let glossary = "User vocabulary. Speech recognition often gets these words wrong. If the text contains a word that sounds like one of them and is clearly a misrecognition, write it the way it is spelled here. Leave unrelated words alone.\n\
-            - 思维导图 (misrecognized before as: 思维到图)\n- Aoide (misrecognized before as: 奥伊德)\n- 前端 (misrecognized before as: 前段)\n- Tauri\n";
-        for text in ["我用思维到图整理了一下需求", "今天试了一下奥一德的语音输入", "前段时间我们讨论了前段的页面怎么改", "这个应用是用 tori 写的", "今天天气不错"] {
-            let start = std::time::Instant::now();
-            println!("[{:?}] {text}\n    -> {:?}", start.elapsed(), correct_terms(text, glossary, &cfg));
-        }
+        let cfg = eval_config();
         for (old, new) in [
             ("这个应用是用 tori 写的", "这个应用是用 Tauri 写的"),
             ("我们明天下午去公司开会", "我们明天晚上去公司开会"),
@@ -704,6 +790,25 @@ NOTE:"), "{p}");
             println!("review {candidates:?}: {:?}", review_corrections(old, new, Some(&candidates), &cfg));
             println!("extract {old} => {new}: {:?}", review_corrections(old, new, None, &cfg));
         }
+    }
+
+    #[test]
+    fn marks_spots_and_parses_choices() {
+        let text = "用AI写，调 tori 的接口";
+        let spot = |found: &str, options: &[&str]| {
+            let start = text.find(found).unwrap();
+            Suspect { range: start..start + found.len(), found: found.into(), options: options.iter().map(|o| o.to_string()).collect() }
+        };
+        let suspects = [spot("AI", &["agent"]), spot("tori", &["Tauri", "Tory"])];
+        assert_eq!(mark_spots(text, &suspects), "用[[1: AI]]写，调 [[2: tori]] 的接口");
+        assert_eq!(list_spots(&suspects), "1. \"AI\": candidate \"agent\"\n2. \"tori\": candidate \"Tauri\" or \"Tory\"\n");
+        assert_eq!(parse_choices("1 | 用AI写 | normal | keep\n2 | 调 tori 的接口 | odd | Tauri", &suspects), [None, Some("Tauri".into())]);
+        assert_eq!(parse_choices("1 | keep\n2 | Tauri", &suspects), [None, Some("Tauri".into())]);
+        assert_eq!(parse_choices("[[2]] | \"tauri\"\n1. | AI", &suspects), [None, Some("Tauri".into())]);
+        // 说了正常却又给了候选词：保留
+        assert_eq!(parse_choices("2 | 调 tori 的接口 | normal | Tauri", &suspects), [None, None]);
+        // 没提到的、编号不存在的、答的不是候选词的：都保留
+        assert_eq!(parse_choices("2 | Tokyo\n3 | agent\nagent", &suspects), [None, None]);
     }
 
     #[test]

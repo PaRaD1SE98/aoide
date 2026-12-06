@@ -58,7 +58,7 @@ Aoide 是一款 Windows 和 macOS 平台的语音输入应用，是 Typeless、W
   ![没有可输入的地方时弹出的结果卡片](docs/images/zh/result.png)
 
 - **按上下文插入**：光标在已有文字中间时，LLM 会参考光标前后的文字，只生成应该插入光标处的内容，并与前后文的语言、标点自然衔接。已有文字绝不会被改动（结果是在光标处粘贴的）。很短的口述直接插入转写结果、保证速度，较长的才交给 LLM（阈值可调）。需要配置 LLM API；密码框的内容绝不会被读取。
-- **记住你的词**：人名、产品名、行业术语总被识别错，只需改正一次。识别结果输入后，直接在输入框里把错的词改对，Aoide 会比对你的修改和它输入的内容，确认两者读音相近（不会把你换了说法误当成识别错误），把这组纠正加入词库，并弹出带 **撤销** 按钮的提示。之后再遇到：反复纠正过的误识别直接替换，其余的连同相关词条交给 LLM 结合上下文改正。也可以在 **设置 → 词库** 里手动添加。
+- **记住你的词**：人名、产品名、行业术语总被识别错，只需改正一次。识别结果输入后，直接在输入框里把错的词改对，Aoide 会比对你的修改和它输入的内容，确认两者读音相近（不会把你换了说法误当成识别错误），把这组纠正加入词库，并弹出带 **撤销** 按钮的提示。之后再遇到时不会见到就换：你纠正过的词往往本身也是你会说的词（比如把「AI」改成过「agent」），所以由 LLM 逐处结合上下文判断，确实识别错了才改。这一步需要配置 LLM。也可以在 **设置 → 词库** 里手动添加。
 
   ![把识别错的人名改对后，屏幕右下角弹出的入库提示，带撤销按钮](docs/images/zh/learned.png)
 
@@ -123,6 +123,10 @@ Aoide 使用 OpenAI 的语音识别格式（`POST {API 地址}/audio/transcripti
 - *API Key* —— 服务端不需要时留空
 - *模型名*
 
+**不用 API，用订阅额度。** 如果本机装了 [Claude Code](https://claude.com/claude-code) 或 [Codex](https://developers.openai.com/codex/cli) 并已登录，可以把 **调用方式** 改成 *Claude Code* 或 *Codex*。Aoide 每次请求会运行对应的命令行工具（`claude` / `codex`），关掉工具、钩子和会话记录，思考强度调到最低，用的是订阅额度，不另外按 token 计费。代价是比 API 慢：Claude Code 每次大约一两秒，Codex 每次几秒。模型名留空就用各自的默认模型，也可以自己填；Claude Code 推荐填 `sonnet`（调低思考后和 `haiku` 一样快，更准）。
+
+也可以选 *Antigravity*（[Antigravity CLI](https://antigravity.google/docs/cli/install)，命令 `agy`，先在终端里运行一次并登录）。它每次请求要几秒，不支持屏幕上下文，而且每次请求自带一大段工具说明，消耗的额度比较多，额度小的账号很快会用完。
+
 **「关闭思考」**（默认开启）通过 `reasoning_effort` 等标准 API 参数让推理模型跳过思考过程，可以明显降低延迟。不支持这些参数的服务会自动退回普通请求。
 
 ## 配置项
@@ -148,18 +152,22 @@ Aoide 使用 OpenAI 的语音识别格式（`POST {API 地址}/audio/transcripti
 | `mute_while_recording` | `true` | 录音期间静音其他正在播放声音的程序，结束后恢复；Aoide 自己的提示音不受影响。macOS 上静音的是输出设备 |
 | `builtin_mic_for_bluetooth` | `true` | 仅 macOS：默认麦克风是蓝牙耳机时改用电脑内置的麦克风录音。用耳机麦克风会让耳机切到通话模式，播放音质变差、结束后断音；没有内置麦克风时仍用耳机的 |
 | `device` | `gpu` | `gpu`（Vulkan；Apple 芯片的 Mac 上为 Metal，Intel Mac 上为 CPU）/ `cpu`。仅对 Whisper 生效，SenseVoice 固定使用 CPU |
-| `polish` | `true` | 是否启用 LLM 润色（`polish_api` 为空时自动跳过） |
+| `polish` | `true` | 是否启用 LLM 润色（没配置 LLM 时自动跳过） |
+| `llm_source` | `api` | LLM 的调用方式：`api`（OpenAI 格式 API）、`claude`（Claude Code 命令行）或 `codex`（Codex 命令行）或 `antigravity`（Antigravity 命令行） |
+| `claude_model` | *（空）* | 传给 `claude --model` 的模型，如 `sonnet`；留空用 Claude Code 的默认模型 |
+| `codex_model` | *（空）* | 传给 `codex --model` 的模型；留空用 Codex 的默认模型 |
+| `antigravity_model` | *（空）* | 传给 `agy --model` 的模型；留空用 Antigravity 的默认模型 |
 | `polish_api` | *（空）* | OpenAI 格式 API base，如 `https://api.openai.com/v1` |
 | `polish_api_key` | *（空）* | API Key，不需要时留空 |
 | `polish_model` | *（空）* | 模型名 |
-| `polish_no_think` | `true` | 通过 API 参数（`reasoning_effort` 等）让推理模型跳过思考；不支持时自动忽略 |
+| `polish_no_think` | `true` | 通过 API 参数（`reasoning_effort` 等）让推理模型跳过思考，不支持时自动忽略；用命令行工具时把思考强度调到最低 |
 | `polish_min_seconds` | `10` | 录音短于此秒数时不润色，直接输出转写结果 |
 | `polish_min_chars` | `12` | 转录结果短于此字符数（去空格）时不润色直接输出；语音修订不受影响 |
 | `polish_repeat_seconds` | `30` | 上一句短语音出结果后这么多秒内又说了一句短语音，这次照样交给 LLM，并附上前几次的识别结果，方便纠正识别错误；`0` 关闭 |
 | `screen_context` | `false` | 开始录音时截取当前窗口，作为输入框附近的上下文，连同识别结果一起发给 LLM。截图会发给你配置的 LLM 服务；模型不支持图片时自动不带截图 |
 | `insert_smart` | `true` | 光标前后有文字时按上下文插入 |
 | `insert_min_seconds` / `insert_min_chars` | `10` / `12` | 录音 / 转写结果短于此值时直接插入，不调用 LLM |
-| `vocab_enabled` | `true` | 用词库纠正识别结果：反复出现的误识别直接替换，其余连同相关词条交给 LLM |
+| `vocab_enabled` | `true` | 用词库纠正识别结果：可能是误识别的词由 LLM 逐处结合上下文判断，确实识别错了才改。需要配置 LLM |
 | `learn_from_edits` | `true` | 识别结果输入后你手动改正的词，自动加入词库 |
 | `learn_mode` | `"hybrid"` | 怎样判断该学哪些：`"mechanical"` 只用本地比对；`"hybrid"` 本地比对后由 LLM 把关，并把词条整理成完整的词；`"llm"` 整段修改交给 LLM 判断。后两种没配置 LLM 时按 `"mechanical"` |
 | `learn_default` | `"accept"` | `"accept"` 学到后直接入库，提示里可撤销；`"reject"` 先询问，点「添加」才入库 |
