@@ -32,7 +32,7 @@
 
 Aoide is a voice typing app for Windows and macOS, an open-source alternative to commercial tools such as Typeless and Wispr Flow.
 
-Your speech is transcribed on your own machine with [SenseVoice](https://github.com/FunAudioLLM/SenseVoice) (via [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx)) or [whisper.cpp](https://github.com/ggml-org/whisper.cpp) (GPU-accelerated through Vulkan on Windows and Metal on macOS), optionally cleaned up by an LLM through any OpenAI-compatible API, and typed straight into whatever input box has focus.
+Your speech is transcribed on your own machine with [SenseVoice](https://github.com/FunAudioLLM/SenseVoice) (via [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx)) or [whisper.cpp](https://github.com/ggml-org/whisper.cpp) (GPU-accelerated through Vulkan on Windows and Metal on macOS), optionally cleaned up by an LLM (through any OpenAI-compatible API, or through the Claude Code, Codex or Antigravity command line tool on a subscription you already have), and typed straight into whatever input box has focus.
 
 No account and no cloud service needed. Audio only leaves your computer if you choose to use a speech recognition API instead of the local model.
 
@@ -117,7 +117,7 @@ Services with their own format (Deepgram, Azure, Gemini, ElevenLabs…) can be u
 
 ### LLM setup (polishing / voice edit)
 
-Any OpenAI-compatible API works, local or remote. In Settings, fill in:
+There are two ways to call the LLM, chosen under **How to call the LLM** in Settings: any OpenAI-compatible API, or a command line tool on this computer (see below). For an API, local or remote, fill in:
 
 - *API base* — e.g. `https://api.openai.com/v1`
 - *API Key* — leave empty if your server doesn't require one

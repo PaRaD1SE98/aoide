@@ -32,7 +32,7 @@
 
 Aoide は Windows と macOS 向けの音声入力アプリで、Typeless や Wispr Flow といった商用ツールのオープンソース版です。
 
-音声は [SenseVoice](https://github.com/FunAudioLLM/SenseVoice)（[sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) 経由）または [whisper.cpp](https://github.com/ggml-org/whisper.cpp)（Windows では Vulkan、macOS では Metal で GPU アクセラレーション）を使って手元のパソコン上で文字に起こされます。必要に応じて OpenAI 互換の任意の API で LLM が整形し、そのままフォーカスのある入力欄に入力します。
+音声は [SenseVoice](https://github.com/FunAudioLLM/SenseVoice)（[sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) 経由）または [whisper.cpp](https://github.com/ggml-org/whisper.cpp)（Windows では Vulkan、macOS では Metal で GPU アクセラレーション）を使って手元のパソコン上で文字に起こされます。必要に応じて LLM が整形し（OpenAI 互換の任意の API、または契約済みのサブスクリプションで使える Claude Code・Codex・Antigravity のコマンドラインツール経由）、そのままフォーカスのある入力欄に入力します。
 
 アカウントもクラウドサービスも不要です。ローカルモデルの代わりに音声認識 API を使うよう設定しない限り、音声がパソコンの外に出ることはありません。
 
@@ -117,7 +117,7 @@ Aoide は OpenAI の音声認識形式（`POST {API ベース URL}/audio/transcr
 
 ### LLM の設定（整形・音声で修正）
 
-ローカル・リモートを問わず、OpenAI 互換の API なら何でも使えます。設定画面で次の項目を入力します。
+LLM の呼び出し方は 2 通りあり、設定の **呼び出し方法** で選びます。OpenAI 互換の任意の API か、このコンピューターのコマンドラインツール（下記参照）です。API の場合はローカル・リモートを問わず使え、設定画面で次の項目を入力します。
 
 - *API ベース URL* — 例：`https://api.openai.com/v1`
 - *API Key* — サーバー側で不要な場合は空欄のままにします

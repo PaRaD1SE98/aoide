@@ -32,7 +32,7 @@
 
 Aoide 是一款 Windows 和 macOS 平台的语音输入应用，是 Typeless、Wispr Flow 等商业工具的开源替代实现。
 
-语音在本机由 [SenseVoice](https://github.com/FunAudioLLM/SenseVoice)（通过 [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) 运行）或 [whisper.cpp](https://github.com/ggml-org/whisper.cpp)（Windows 上通过 Vulkan、macOS 上通过 Metal 进行 GPU 加速）识别，可选通过任意 OpenAI 格式 API 交给 LLM 润色，然后直接输出到当前焦点所在的输入框。
+语音在本机由 [SenseVoice](https://github.com/FunAudioLLM/SenseVoice)（通过 [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) 运行）或 [whisper.cpp](https://github.com/ggml-org/whisper.cpp)（Windows 上通过 Vulkan、macOS 上通过 Metal 进行 GPU 加速）识别，可选交给 LLM 润色（通过任意 OpenAI 格式 API，或者用你已有订阅的 Claude Code、Codex、Antigravity 命令行），然后直接输出到当前焦点所在的输入框。
 
 不需要账号、不依赖云服务。只有当你选择用语音识别 API 代替本地模型时，音频才会离开你的电脑。
 
@@ -117,7 +117,7 @@ Aoide 使用 OpenAI 的语音识别格式（`POST {API 地址}/audio/transcripti
 
 ### 配置 LLM（润色 / 语音修订）
 
-支持任意 OpenAI 格式 API，本地或远程均可。在设置中填写：
+有两种调用方式，在设置的 **调用方式** 里选：任意 OpenAI 格式的 API，或者本机的命令行工具（见下文）。用 API 时本地或远程均可，在设置中填写：
 
 - *API 地址* —— 如 `https://api.openai.com/v1`
 - *API Key* —— 服务端不需要时留空
