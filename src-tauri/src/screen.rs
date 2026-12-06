@@ -38,6 +38,11 @@ impl Shot {
         Some(Shot { jpeg, width: img.width(), height: img.height() })
     }
 
+    /// JPEG 数据
+    pub fn jpeg(&self) -> &[u8] {
+        &self.jpeg
+    }
+
     pub fn data_url(&self) -> String {
         format!("data:image/jpeg;base64,{}", base64::engine::general_purpose::STANDARD.encode(&self.jpeg))
     }
@@ -48,7 +53,7 @@ pub struct Pending(Option<mpsc::Receiver<Option<Shot>>>);
 
 /// 开启了屏幕上下文、配置了 LLM 时，在后台截取前台窗口
 pub fn begin(cfg: &Config) -> Pending {
-    if !cfg.screen_context || cfg.polish_api.trim().is_empty() {
+    if !cfg.screen_context || !cfg.llm_ready() || crate::cli::Tool::of(cfg).is_some_and(|tool| !tool.takes_images()) {
         return Pending(None);
     }
     let (tx, rx) = mpsc::channel();

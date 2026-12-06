@@ -30,7 +30,7 @@ fn height(rows: usize) -> f64 {
 pub struct Item {
     pub wrong: String,
     pub right: String,
-    /// 这个纠正累计学到的次数（≥ 2 之后会直接替换）
+    /// 这个纠正累计学到的次数
     pub count: u32,
 }
 

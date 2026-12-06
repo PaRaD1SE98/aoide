@@ -1,4 +1,5 @@
 mod audio;
+mod cli;
 mod clipboard;
 mod config;
 mod controller;
@@ -24,6 +25,8 @@ mod translate_card;
 mod tray;
 mod updater;
 mod vocab;
+#[cfg(test)]
+mod vocab_eval;
 
 /// 平台相关的实现（键盘钩子、模拟按键、焦点检测、静音、原生窗口……）。两个平台提供相同的接口
 #[cfg(windows)]
@@ -150,6 +153,8 @@ struct SettingsPayload {
     platform: &'static str,
     /// 「跟随系统」时实际使用的语言
     system_language: &'static str,
+    /// 本机装了哪些能用来调用 LLM 的命令行工具（"claude"、"codex"、"antigravity"）
+    cli_installed: Vec<&'static str>,
     /// 各项设置的默认值（设置页「恢复默认」用）
     defaults: Config,
     /// 内置提示词（自定义为空时显示和使用）
@@ -172,6 +177,7 @@ fn get_settings(app: AppHandle, ctl: State<Arc<Controller>>) -> SettingsPayload 
         version: app.package_info().version.to_string(),
         platform: std::env::consts::OS,
         system_language: i18n::system_language(),
+        cli_installed: [("claude", cli::Tool::Claude), ("codex", cli::Tool::Codex), ("antigravity", cli::Tool::Antigravity)].into_iter().filter(|(_, tool)| cli::installed(*tool)).map(|(name, _)| name).collect(),
         defaults: Config::default(),
         default_style_prompt: llm::STYLE_PROMPT,
         default_polish_prompt: llm::POLISH_PROMPT,

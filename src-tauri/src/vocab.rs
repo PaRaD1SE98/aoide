@@ -2,15 +2,18 @@
 //!
 //! 存在 %APPDATA%\Aoide\vocabulary.json。来源有两种：设置页手动添加；用户手动修改识别结果时自动学习（learn.rs）。
 //! 使用方式（controller.rs）：
-//! - 高置信度的误识别写法（手动添加的，或同一纠正出现过 2 次以上）直接在本地替换
-//! - 其余与识别结果相关的词条（出现了误识别写法，或有读音相近的片段）交给 LLM 判断
+//! - 找出识别结果里可疑的地方（出现了记过的误识别写法，或有读音相近的片段），交给 LLM 逐处结合上下文判断，
+//!   只把它判定为识别错误的那几处改成正确写法（llm::check_spots）。没配置 LLM 时不纠正。
+//!   不按词库直接替换，也不把词库附在润色的提示词里：误识别写法往往本身也是用户会说的词
+//!   （「AI」之于「agent」、「Next」之于「Nuxt」），前者见到就换，后者模型看到词条也会照着全换，把说对的改错
 //! - whisper 模型额外把词条放进初始提示，让识别本身更偏向这些词（优先最近用到的）
 //!
 //! 大小有上限（设置页的「词库大小上限」）：平时不删，保存时超出上限才按「最久没用到、用得最少」
-//! 删掉自动学到的词条，手动添加的不删。学到、命中替换、交给 LLM 参考，都算用到一次
+//! 删掉自动学到的词条，手动添加的不删。学到、用来改正了一处识别错误，都算用到一次
 
 use crate::phonetic::{self, is_cjk};
 use serde::{Deserialize, Serialize};
+use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -26,13 +29,6 @@ pub struct Variant {
     /// 用户手动添加
     #[serde(default)]
     pub manual: bool,
-}
-
-impl Variant {
-    /// 高置信度：手动添加的，或同一纠正出现过 2 次以上
-    fn confident(&self) -> bool {
-        self.manual || self.count >= 2
-    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -120,19 +116,6 @@ fn prune(entries: &mut Vec<Entry>) -> usize {
     }
     entries.retain(|e| !removed.contains(&e.id));
     removed.len()
-}
-
-/// 这些词条用到了一次（命中替换、交给 LLM 参考）
-fn touch(ids: &[u64]) {
-    if ids.is_empty() {
-        return;
-    }
-    with(|entries| {
-        for e in entries.iter_mut().filter(|e| ids.contains(&e.id)) {
-            e.touch();
-        }
-        save(entries);
-    })
 }
 
 /// 一次学习对词库的改动，用于撤销
@@ -294,100 +277,125 @@ pub fn undo(changes: &[Change]) {
     })
 }
 
-/// 片段是否足够长、可以不看上下文直接替换：至少 3 个汉字，或至少 3 个字母的整词。
-/// 两个字的（如「前段 → 前端」）直接替换会误伤「前段时间」，交给 LLM 结合上下文判断
-fn safe_to_replace(s: &str) -> bool {
-    let cjk = s.chars().filter(|&c| is_cjk(c)).count();
-    let alpha = s.chars().filter(|c| c.is_ascii_alphabetic()).count();
-    cjk >= 3 || (cjk == 0 && alpha >= 3)
+/// 识别结果里一处可疑的地方：这段文字可能是某个词条的误识别，要不要改由 LLM 结合上下文判断
+#[derive(Clone, Debug, PartialEq)]
+pub struct Suspect {
+    /// 在识别结果里的字节范围
+    pub range: Range<usize>,
+    /// 识别结果里的写法
+    pub found: String,
+    /// 用户可能想说的词（词条的正确写法）；同一种误识别写法记在几个词条下时有多个
+    pub options: Vec<String>,
 }
 
-/// 把 text 里的 from 替换为 to；西文按整词匹配（前后不能紧挨字母数字）
-fn replace_word(text: &str, from: &str, to: &str) -> String {
-    let latin = !from.chars().any(is_cjk);
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(pos) = rest.find(from) {
-        let before = rest[..pos].chars().last();
-        let after = rest[pos + from.len()..].chars().next();
-        let boundary = |c: Option<char>| c.is_none_or(|c| !c.is_alphanumeric() || is_cjk(c));
-        out.push_str(&rest[..pos]);
-        if !latin || (boundary(before) && boundary(after)) {
-            out.push_str(to);
-        } else {
-            out.push_str(from);
-        }
-        rest = &rest[pos + from.len()..];
+/// 一次最多交给 LLM 判断多少处
+const MAX_SUSPECTS: usize = 30;
+/// 没记过误识别写法时，读音相似度达到这个值的片段也算可疑
+const SOUNDS_ALIKE: f32 = 0.75;
+
+/// 识别结果里可疑的地方（见 find_suspects）
+pub fn suspects(text: &str) -> Vec<Suspect> {
+    find_suspects(&all(), text)
+}
+
+/// word 在 text 里出现的位置（西文不分大小写、按整词匹配：前后不能紧挨字母数字）
+fn occurrences(text: &str, word: &str) -> Vec<Range<usize>> {
+    let word = word.trim();
+    if word.is_empty() {
+        return Vec::new();
     }
-    out.push_str(rest);
+    // 只把 ASCII 字母转小写，字节位置不变
+    let (hay, needle) = (text.to_ascii_lowercase(), word.to_ascii_lowercase());
+    let latin = !word.chars().any(is_cjk);
+    let boundary = |c: Option<char>| c.is_none_or(|c| !c.is_ascii_alphanumeric());
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some(pos) = hay[from..].find(&needle) {
+        let (a, b) = (from + pos, from + pos + needle.len());
+        if !latin || (boundary(text[..a].chars().last()) && boundary(text[b..].chars().next())) {
+            out.push(a..b);
+        }
+        from = b;
+    }
     out
 }
 
-/// 高置信度的误识别写法直接替换为正确写法；返回替换后的文字和替换了哪些
-pub fn apply_confident(text: &str) -> (String, Vec<(String, String)>) {
-    let entries = all();
-    let mut out = text.to_string();
-    let mut applied = Vec::new();
-    let mut used = Vec::new();
+/// 找出 text 里可疑的地方，按出现的先后排列：
+/// - 出现了某个词条记过的误识别写法（落在正确写法里面的不算，如「思维导图」里的「导图」）
+/// - 词条没有误识别写法出现、正确写法也不在时，和它读音相近的片段（两个字的中文词条除外）
+///
+/// 中文里只是某个更长的常用词的一部分的不算（「前段时间」里的「前段」、「修饰语」里的「修饰」），
+/// 读音相近的片段全都落在常用词里的也不算（「这个面试」里的「个面试」之于「Gemini」）：识别出来的是正常的词。
+/// 这里只是找出来，一处也不改：误识别写法往往本身也是用户会说的词，改不改要看上下文
+pub(crate) fn find_suspects(entries: &[Entry], text: &str) -> Vec<Suspect> {
+    // 词典里两个字以上的中文词（不用新词发现，认不出的字各自成词）
+    let words: Vec<Range<usize>> = if text.chars().any(is_cjk) {
+        let tokens = crate::learn::jieba().cut(text, false);
+        tokens.iter().filter(|t| t.end - t.start >= 2 && t.word.chars().all(is_cjk)).map(|t| t.byte_start..t.byte_end).collect()
+    } else {
+        Vec::new()
+    };
+    let inside_longer_word = |r: &Range<usize>| words.iter().any(|w| w.start <= r.start && r.end <= w.end && w.len() > r.len());
+    let all_real_words = |r: &Range<usize>| {
+        text[r.clone()].chars().all(is_cjk) && text[r.clone()].char_indices().all(|(i, _)| words.iter().any(|w| w.contains(&(r.start + i))))
+    };
+    // （0 记过的误识别写法 / 1 读音相近，范围，词条）
+    let mut found: Vec<(u8, Range<usize>, &str)> = Vec::new();
     for e in entries.iter().filter(|e| e.enabled) {
-        for v in e.variants.iter().filter(|v| v.confident() && safe_to_replace(&v.text)) {
-            // 误识别写法是正确写法的一部分时（如「导图」之于「思维导图」）不替换，以免重复
-            if e.term.contains(&v.text) || !out.contains(&v.text) {
-                continue;
+        let own = occurrences(text, &e.term);
+        let mut seen = false;
+        for v in &e.variants {
+            for r in occurrences(text, &v.text) {
+                if !own.iter().any(|o| o.start < r.end && r.start < o.end) && !inside_longer_word(&r) {
+                    found.push((0, r, &e.term));
+                    seen = true;
+                }
             }
-            let replaced = replace_word(&out, &v.text, &e.term);
-            if replaced != out {
-                applied.push((v.text.clone(), e.term.clone()));
-                used.push(e.id);
-                out = replaced;
+        }
+        // 两个字的中文词条不按读音找：同音、近音的两个字到处都是（「音识」之于「净值」），只认记过的误识别写法
+        let sound = e.term.chars().filter(|c| !c.is_whitespace()).count() >= 3 || !e.term.chars().all(is_cjk);
+        if sound && !seen && own.is_empty() {
+            if let Some((_, r)) = phonetic::best_span(text, &e.term).filter(|(score, r)| *score >= SOUNDS_ALIKE && !all_real_words(r)) {
+                found.push((1, r, &e.term));
             }
         }
     }
-    touch(&used);
-    (out, applied)
-}
-
-/// 交给 LLM 的相关词条上限
-const MAX_RELEVANT: usize = 20;
-
-/// 与这段识别结果相关的词条：出现了误识别写法，或有和正确写法读音相近的片段（正确写法已经出现的不算）
-pub fn relevant(text: &str) -> Vec<Entry> {
-    let mut scored: Vec<(f32, Entry)> = all()
-        .into_iter()
-        .filter(|e| e.enabled && !text.contains(&e.term))
-        .filter_map(|e| {
-            let score = if e.variants.iter().any(|v| text.contains(&v.text)) {
-                2.0
-            } else {
-                phonetic::best_match(text, &e.term)
-            };
-            (score >= 0.75).then_some((score, e))
-        })
-        .collect();
-    scored.sort_by(|a, b| b.0.total_cmp(&a.0));
-    let found: Vec<Entry> = scored.into_iter().take(MAX_RELEVANT).map(|(_, e)| e).collect();
-    touch(&found.iter().map(|e| e.id).collect::<Vec<_>>());
-    found
-}
-
-/// 给 LLM 的词库说明（作为 system 消息，不影响用户自定义的提示词）；没有相关词条时返回 None
-pub fn glossary(entries: &[Entry]) -> Option<String> {
-    if entries.is_empty() {
-        return None;
-    }
-    // 和提示词一样用英文写
-    let mut s = String::from(
-        "User vocabulary. Speech recognition often gets these words wrong. If the text contains a word that sounds like one of them and is clearly a misrecognition, write it the way it is spelled here. Leave unrelated words alone.\n",
-    );
-    for e in entries {
-        let seen: Vec<&str> = e.variants.iter().map(|v| v.text.as_str()).collect();
-        if seen.is_empty() {
-            s.push_str(&format!("- {}\n", e.term));
-        } else {
-            s.push_str(&format!("- {} (misrecognized before as: {})\n", e.term, seen.join(", ")));
+    // 互相重叠的只留一处：记过的优先于读音相近的，长的优先于短的
+    found.sort_by_key(|(kind, r, _)| (*kind, std::cmp::Reverse(r.len()), r.start));
+    let mut out: Vec<Suspect> = Vec::new();
+    for (_, r, term) in found {
+        if let Some(s) = out.iter_mut().find(|s| s.range == r) {
+            if s.options.len() < 3 && !s.options.iter().any(|o| o == term) {
+                s.options.push(term.to_string());
+            }
+        } else if out.len() < MAX_SUSPECTS && out.iter().all(|s| s.range.end <= r.start || r.end <= s.range.start) {
+            out.push(Suspect { found: text[r.clone()].to_string(), range: r, options: vec![term.to_string()] });
         }
     }
-    Some(s)
+    out.sort_by_key(|s| s.range.start);
+    out
+}
+
+/// 把 LLM 判定为识别错误的地方改成正确写法。choices 和 suspects 一一对应，None 为保留原样
+pub fn apply(text: &str, suspects: &[Suspect], choices: &[Option<String>]) -> String {
+    let mut out = text.to_string();
+    let mut used = Vec::new();
+    // 从后往前改，前面的位置不受影响
+    for (s, choice) in suspects.iter().zip(choices).rev() {
+        if let Some(term) = choice {
+            out.replace_range(s.range.clone(), term);
+            used.push(term.clone());
+        }
+    }
+    if !used.is_empty() {
+        with(|entries| {
+            for e in entries.iter_mut().filter(|e| used.contains(&e.term)) {
+                e.touch();
+            }
+            save(entries);
+        });
+    }
+    out
 }
 
 /// whisper 初始提示：启用的词条，最近用到的优先，最多约 200 字符
@@ -411,12 +419,52 @@ pub fn prompt_terms() -> String {
 mod tests {
     use super::*;
 
+    fn entry(id: u64, term: &str, variants: &[&str]) -> Entry {
+        Entry {
+            id,
+            term: term.into(),
+            variants: variants.iter().map(|v| Variant { text: v.to_string(), count: 1, manual: false }).collect(),
+            manual: false,
+            enabled: true,
+            last_used: 0,
+            uses: 0,
+        }
+    }
+
     #[test]
-    fn replaces_whole_words_only() {
-        assert_eq!(replace_word("用 tori 写的 history", "tori", "Tauri"), "用 Tauri 写的 history");
-        assert_eq!(replace_word("思维到图和思维到图", "思维到图", "思维导图"), "思维导图和思维导图");
-        assert!(safe_to_replace("奥伊德") && safe_to_replace("tori"));
-        assert!(!safe_to_replace("前段") && !safe_to_replace("到") && !safe_to_replace("ab"));
+    fn finds_suspect_spots() {
+        let entries = [entry(1, "agent", &["AI"]), entry(2, "Tauri", &["tori"]), entry(3, "思维导图", &["导图", "思维到图"]), entry(4, "Aoide", &[])];
+        let spots = |text: &str| find_suspects(&entries, text).into_iter().map(|s| (s.found, s.options.join("/"))).collect::<Vec<_>>();
+        // 每次出现各算一处；西文按整词、不分大小写
+        assert_eq!(spots("用AI写，再让 ai 检查，不要 AIGC"), [("AI".into(), "agent".into()), ("ai".into(), "agent".into())]);
+        assert_eq!(spots("用 tori 写的 history"), [("tori".into(), "Tauri".into())]);
+        // 落在正确写法里面的不算
+        assert_eq!(spots("画一张思维导图"), []);
+        assert_eq!(spots("画一张导图，再画一张思维到图"), [("导图".into(), "思维导图".into()), ("思维到图".into(), "思维导图".into())]);
+        // 没记过误识别写法：读音相近的片段
+        assert_eq!(spots("今天试了一下奥伊德的语音输入"), [("奥伊德".into(), "Aoide".into())]);
+        assert_eq!(spots("今天天气不错"), []);
+        // 只是更长的常用词的一部分：不算
+        let entries = [entry(1, "前端", &["前段"]), entry(2, "休市", &["修饰"]), entry(3, "Gemini", &[])];
+        let spots = |text: &str| find_suspects(&entries, text).into_iter().map(|s| s.found).collect::<Vec<_>>();
+        assert_eq!(spots("前段时间我们讨论了前段的页面怎么改"), ["前段"]);
+        assert_eq!(spots("这句话的修饰语太多了，港股修饰"), ["修饰"]);
+        assert_eq!(spots("公开他们的这个面试的具体步骤"), Vec::<String>::new());
+        // 两个字的中文词条不按读音找
+        assert_eq!(find_suspects(&[entry(1, "净值", &["静止"])], "语音识别的精致程度"), []);
+        // 同一种误识别写法记在两个词条下：一处，两个候选
+        let both = [entry(1, "Claude", &["Cloud"]), entry(2, "Kloud", &["Cloud"])];
+        assert_eq!(find_suspects(&both, "用 Cloud 写")[0].options, ["Claude", "Kloud"]);
+    }
+
+    #[test]
+    fn applies_only_chosen_fixes() {
+        let entries = [entry(1, "agent", &["AI"]), entry(2, "Tauri", &["tori"])];
+        let text = "用AI写，再让AI调 tori 的接口";
+        let suspects = find_suspects(&entries, text);
+        assert_eq!(suspects.len(), 3);
+        // 全部保留时不动词库文件，原样返回
+        assert_eq!(apply(text, &suspects, &[None, None, None]), text);
     }
 
     /// 超出大小上限：删最久没用到的自动学习词条，手动添加的再久没用也留着

@@ -3,7 +3,7 @@
 //!
 //!   cargo test --lib learn_eval -- --ignored --nocapture
 //!
-//! 用本机配置里的 LLM API。可选环境变量：EVAL_MODES=mechanical,hybrid,llm（默认全部）、
+//! 用本机配置里的 LLM；EVAL_LLM=api / claude / codex 可以临时换一种调用方式，EVAL_MODEL 换模型。可选环境变量：EVAL_MODES=mechanical,hybrid,llm（默认全部）、
 //! EVAL_RUNS=次数（默认 1，LLM 的回答有随机性，多跑几次看稳定性）、EVAL_ONLY=例子名的一部分。
 //! 用户的 app.log 里出现新的误学（Learn: 开头的行）时，把它加进来
 
@@ -144,8 +144,8 @@ fn run(case: &Case, mode: Mode, cfg: &Config) -> Outcome {
 #[test]
 #[ignore]
 fn learn_eval() {
-    let cfg = Config::load();
-    assert!(!cfg.polish_api.trim().is_empty(), "configure an LLM API first");
+    let cfg = llm::eval_config();
+    assert!(cfg.llm_ready(), "configure an LLM first");
     let modes: Vec<Mode> = std::env::var("EVAL_MODES")
         .unwrap_or_else(|_| "mechanical,hybrid,llm".into())
         .split(',')
@@ -159,7 +159,7 @@ fn learn_eval() {
     let runs: usize = std::env::var("EVAL_RUNS").ok().and_then(|n| n.parse().ok()).unwrap_or(1);
     let only = std::env::var("EVAL_ONLY").unwrap_or_default();
     let cases: Vec<&Case> = CASES.iter().filter(|c| c.name.contains(only.as_str())).collect();
-    println!("model {} — {} cases × {runs} run(s)", cfg.polish_model, cases.len());
+    println!("{} — {} cases × {runs} run(s)", llm::describe(&cfg), cases.len());
 
     let mut summary = Vec::new();
     for &mode in &modes {

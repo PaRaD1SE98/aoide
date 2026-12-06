@@ -209,6 +209,7 @@ select {
   background-position: right 12px center;
 }
 select option { background: var(--control); color: var(--text); }
+select optgroup { background: var(--control); color: var(--text-2, var(--text)); font-style: normal; font-weight: 600; }
 
 .num { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); }
 .num input { width: 72px; color: var(--text); }
@@ -329,6 +330,7 @@ kbd {
 
 [hidden] { display: none !important; }
 /* 语音识别页：按识别方式只显示本地模型或 API 的设置 */
+#pane-llm:not([data-source="api"]) .llm-api, #pane-llm:not([data-source="claude"]) .llm-claude, #pane-llm:not([data-source="codex"]) .llm-codex, #pane-llm:not([data-source="antigravity"]) .llm-antigravity { display: none !important; }
 #pane-speech[data-source="api"] .local-only, #pane-speech:not([data-source="api"]) .api-only { display: none !important; }
 
 /* 窄窗口：导航只显示图标 */

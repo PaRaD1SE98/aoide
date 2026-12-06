@@ -8,6 +8,8 @@ let saved;   // 已生效的 { config, autostart }
 let state;   // 界面上的 { config, autostart }
 let models = [];
 let defaultModelDir = "";
+// 本机装了哪些能调用 LLM 的命令行工具（"claude"、"codex"、"antigravity"）
+let cliInstalled = [];
 let downloading = null;
 let systemLanguage = "zh";
 let defaultPrompts = {};
@@ -145,6 +147,11 @@ function renderSource() {
   const api = state.config.speech_source === "api";
   $("pane-speech").dataset.source = api ? "api" : "local";
   $("source-desc").textContent = t(api ? "source.apiDesc" : "source.localDesc");
+  // LLM 的调用方式：API，或本机的命令行工具（没装时提示）
+  const llm = ["claude", "codex", "antigravity"].includes(state.config.llm_source) ? state.config.llm_source : "api";
+  $("pane-llm").dataset.source = llm;
+  const missing = llm !== "api" && !cliInstalled.includes(llm);
+  $("llm-source-desc").textContent = t(missing ? "llmSource.missing" : `llmSource.${llm}Desc`, { name: { claude: "Claude Code", codex: "Codex", antigravity: "Antigravity CLI" }[llm], cmd: llm === "antigravity" ? "agy" : llm });
 }
 
 function render() {
@@ -421,6 +428,7 @@ function bind() {
       else state.config[key] = el.value;
       if (key === "model") renderModelStatus();
       if (key === "ui_language") applyLanguage();
+      if (key === "llm_source") renderSource();
       if (key === "model_dir") {
         clearTimeout(modelDirTimer);
         modelDirTimer = setTimeout(refreshModels, 400);
@@ -598,6 +606,7 @@ async function init() {
   $("log-dir").textContent = s.log_dir;
   models = s.models;
   defaultModelDir = s.default_model_dir;
+  cliInstalled = s.cli_installed ?? [];
   systemLanguage = s.system_language;
   PLATFORM = s.platform;
   // 蓝牙耳机改用内置麦克风：只在 macOS 上实现

@@ -119,38 +119,49 @@ pub fn similarity(a: &str, b: &str) -> f32 {
     strsim::normalized_levenshtein(&la, &lb) as f32
 }
 
-/// 文本里最像 term 的片段的相似度（找识别结果里有没有某个词条的误识别）。
+/// 文本里最像 term 的片段的相似度
+#[cfg(test)]
+fn best_match(text: &str, term: &str) -> f32 {
+    best_span(text, term).map_or(0.0, |(score, _)| score)
+}
+
+/// 文本里最像 term 的片段：相似度和它在 text 里的字节范围。
 /// 中文词条在连续汉字里滑动比较；西文词条和连续汉字（音译）、相邻的 1~3 个西文单词比较
-pub fn best_match(text: &str, term: &str) -> f32 {
+pub fn best_span(text: &str, term: &str) -> Option<(f32, std::ops::Range<usize>)> {
     let term_chars: Vec<char> = term.chars().filter(|c| !c.is_whitespace()).collect();
     if term_chars.len() < 2 {
-        return 0.0;
+        return None;
     }
-    // 把文本切成「连续汉字」和「西文单词」两种片段
-    let mut runs: Vec<Vec<char>> = Vec::new();
-    let mut words: Vec<String> = Vec::new();
-    let mut cur: Vec<char> = Vec::new();
-    let mut word = String::new();
-    for c in text.chars() {
+    // 把文本切成「连续汉字」和「西文单词」两种片段，各自记下在 text 里的字节位置
+    let mut runs: Vec<Vec<(usize, char)>> = Vec::new();
+    let mut words: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut cur: Vec<(usize, char)> = Vec::new();
+    let mut word: Option<usize> = None;
+    for (i, c) in text.char_indices() {
         if is_cjk(c) {
-            cur.push(c);
+            cur.push((i, c));
         } else if !cur.is_empty() {
             runs.push(std::mem::take(&mut cur));
         }
         if c.is_ascii_alphanumeric() {
-            word.push(c);
-        } else if !word.is_empty() {
-            words.push(std::mem::take(&mut word));
+            word.get_or_insert(i);
+        } else if let Some(start) = word.take() {
+            words.push(start..i);
         }
     }
     if !cur.is_empty() {
         runs.push(cur);
     }
-    if !word.is_empty() {
-        words.push(word);
+    if let Some(start) = word {
+        words.push(start..text.len());
     }
 
-    let mut best = 0.0f32;
+    let mut best: Option<(f32, std::ops::Range<usize>)> = None;
+    let mut consider = |score: f32, range: std::ops::Range<usize>| {
+        if best.as_ref().is_none_or(|(b, _)| score > *b) {
+            best = Some((score, range));
+        }
+    };
     let term_cjk = term_chars.iter().all(|&c| is_cjk(c));
     let (min_len, max_len) = if term_cjk {
         (term_chars.len().saturating_sub(1).max(2), term_chars.len() + 1)
@@ -161,14 +172,20 @@ pub fn best_match(text: &str, term: &str) -> f32 {
     for run in &runs {
         for len in min_len..=max_len.min(run.len()) {
             for w in run.windows(len) {
-                best = best.max(similarity(&w.iter().collect::<String>(), term));
+                let (last, c) = w[len - 1];
+                consider(similarity(&w.iter().map(|&(_, c)| c).collect::<String>(), term), w[0].0..last + c.len_utf8());
             }
         }
     }
     if !term_cjk {
         for len in 1..=3.min(words.len()) {
             for w in words.windows(len) {
-                best = best.max(similarity(&w.join(" "), term));
+                // 相邻的单词之间只能隔着空白或连字符（get hub、cuber-netties），隔着别的文字就不是一个词
+                if w.windows(2).any(|p| !text[p[0].end..p[1].start].chars().all(|c| c.is_whitespace() || c == '-')) {
+                    continue;
+                }
+                let joined: Vec<&str> = w.iter().map(|r| &text[r.clone()]).collect();
+                consider(similarity(&joined.join(" "), term), w[0].start..w[len - 1].end);
             }
         }
     }
@@ -209,5 +226,10 @@ mod tests {
         assert!(best_match("今天试了一下奥伊德的语音输入", "Aoide") >= 0.75);
         assert!(best_match("this app is built with tori and rust", "Tauri") >= 0.6);
         assert!(best_match("今天天气很好", "思维导图") < 0.6);
+        // 片段的位置
+        let text = "今天试了一下奥伊德的语音输入";
+        assert_eq!(best_span(text, "Aoide").map(|(_, r)| &text[r]), Some("奥伊德"));
+        let text = "I pushed it to get hub last night";
+        assert_eq!(best_span(text, "GitHub").map(|(_, r)| &text[r]), Some("get hub"));
     }
 }

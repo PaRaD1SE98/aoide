@@ -32,7 +32,7 @@
 
 Aoide is a voice typing app for Windows and macOS, an open-source alternative to commercial tools such as Typeless and Wispr Flow.
 
-Your speech is transcribed on your own machine with [SenseVoice](https://github.com/FunAudioLLM/SenseVoice) (via [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx)) or [whisper.cpp](https://github.com/ggml-org/whisper.cpp) (GPU-accelerated through Vulkan on Windows and Metal on macOS), optionally cleaned up by an LLM through any OpenAI-compatible API, and typed straight into whatever input box has focus.
+Your speech is transcribed on your own machine with [SenseVoice](https://github.com/FunAudioLLM/SenseVoice) (via [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx)) or [whisper.cpp](https://github.com/ggml-org/whisper.cpp) (GPU-accelerated through Vulkan on Windows and Metal on macOS), optionally cleaned up by an LLM (through any OpenAI-compatible API, or through the Claude Code, Codex or Antigravity command line tool on a subscription you already have), and typed straight into whatever input box has focus.
 
 No account and no cloud service needed. Audio only leaves your computer if you choose to use a speech recognition API instead of the local model.
 
@@ -58,7 +58,7 @@ If you find Aoide useful, please give it a ⭐ star. It helps more people discov
   ![Result card shown when there is no input box to type into](docs/images/en/result.png)
 
 - **Context-aware insertion**: when the cursor sits inside existing text, the LLM sees the text before and after the cursor and writes only the piece that belongs at the cursor, matching the surrounding language and punctuation. The existing text is never changed — the result is pasted at the cursor. Short dictation is inserted as transcribed for speed; the LLM step kicks in for longer input (configurable). Requires an LLM API; password fields are never read.
-- **Learns your words**: names, product names and jargon that keep coming out wrong only need to be fixed once. Correct the word in the text box after it is typed, and Aoide compares your edit with what it typed, checks that the two sound alike (so rewording is not mistaken for a recognition error), adds the pair to your vocabulary and shows a small notice with **Undo**. Next time, a misrecognition you have corrected repeatedly is replaced directly; others are passed to the LLM together with the related vocabulary entries, so it can fix them in context. You can also add words by hand under **Settings → Vocabulary**.
+- **Learns your words**: names, product names and jargon that keep coming out wrong only need to be fixed once. Correct the word in the text box after it is typed, and Aoide compares your edit with what it typed, checks that the two sound alike (so rewording is not mistaken for a recognition error), adds the pair to your vocabulary and shows a small notice with **Undo**. Next time the same thing comes out, nothing is replaced blindly: a word you corrected is often a word you also say and mean ("AI" once corrected to "agent"), so the LLM looks at each such spot in its sentence and changes it only where it really is a recognition error. This needs an LLM API. You can also add words by hand under **Settings → Vocabulary**.
 
   ![The notice in the bottom-right corner after you correct a misrecognized name, with an Undo button](docs/images/en/learned.png)
 
@@ -117,11 +117,15 @@ Services with their own format (Deepgram, Azure, Gemini, ElevenLabs…) can be u
 
 ### LLM setup (polishing / voice edit)
 
-Any OpenAI-compatible API works, local or remote. In Settings, fill in:
+There are two ways to call the LLM, chosen under **How to call the LLM** in Settings: any OpenAI-compatible API, or a command line tool on this computer (see below). For an API, local or remote, fill in:
 
 - *API base* — e.g. `https://api.openai.com/v1`
 - *API Key* — leave empty if your server doesn't require one
 - *Model name*
+
+**Without an API, on your subscription.** If you have [Claude Code](https://claude.com/claude-code) or [Codex](https://developers.openai.com/codex/cli) installed and signed in, set **How to call the LLM** to *Claude Code* or *Codex*. Aoide then runs the command line tool (`claude` / `codex`) for each request, with tools, hooks and session history turned off and reasoning set to its lowest, so the work counts against your subscription instead of being billed per token. It is slower than an API: about a second or two per request with Claude Code, a few seconds with Codex. Each uses its own default model unless you enter one; with Claude Code, `sonnet` is a good choice (as fast as `haiku` at low reasoning, and more accurate).
+
+*Antigravity* ([Antigravity CLI](https://antigravity.google/docs/cli/install), the `agy` command; run it once in a terminal and sign in first) is also available. Each request takes a few seconds, screen context is not supported, and every request carries a large built-in tool description, so it uses a fair amount of quota and a small plan runs out quickly.
 
 **Disable thinking** (on by default) asks reasoning models to skip their thinking phase through standard API parameters such as `reasoning_effort`, which cuts latency a lot. Servers that don't support these parameters fall back to a normal request automatically.
 
@@ -148,18 +152,22 @@ Settings are stored in `%APPDATA%\Aoide\config.json` (macOS: `~/Library/Applicat
 | `mute_while_recording` | `true` | Mute other apps that are playing audio while recording, and restore them afterwards. Aoide's own cues are not affected. On macOS the output device is muted |
 | `builtin_mic_for_bluetooth` | `true` | macOS only: when the default microphone is a Bluetooth headset, record with the Mac's built-in microphone instead. The headset's microphone switches it to call mode, so playback sounds worse and drops out afterwards. Without a built-in microphone, the headset's is used |
 | `device` | `gpu` | `gpu` (Vulkan; Metal on Apple silicon Macs, CPU on Intel Macs) / `cpu`. Whisper only; SenseVoice always runs on the CPU |
-| `polish` | `true` | Enable LLM polishing (skipped while `polish_api` is empty) |
+| `polish` | `true` | Enable LLM polishing (skipped while no LLM is set up) |
+| `llm_source` | `api` | How to call the LLM: `api` (OpenAI-compatible API), `claude` (Claude Code command line tool) , `codex` (Codex command line tool) or `antigravity` (Antigravity command line tool) |
+| `claude_model` | *(empty)* | Model passed to `claude --model`, e.g. `sonnet`; empty uses Claude Code's default |
+| `codex_model` | *(empty)* | Model passed to `codex --model`; empty uses Codex's default |
+| `antigravity_model` | *(empty)* | Model passed to `agy --model`; empty uses Antigravity's default |
 | `polish_api` | *(empty)* | OpenAI-compatible API base URL, e.g. `https://api.openai.com/v1` |
 | `polish_api_key` | *(empty)* | API key; leave empty if not required |
 | `polish_model` | *(empty)* | Model name |
-| `polish_no_think` | `true` | Ask reasoning models to skip thinking via API parameters (`reasoning_effort`, etc.); ignored where unsupported |
+| `polish_no_think` | `true` | Ask reasoning models to skip thinking via API parameters (`reasoning_effort`, etc.), ignored where unsupported; with a command line tool, reasoning is set to its lowest |
 | `polish_min_seconds` | `10` | Recordings shorter than this (in seconds) are output as transcribed, without polishing |
 | `polish_min_chars` | `12` | Transcripts shorter than this (ignoring spaces) are output as-is without polishing. Doesn't apply to voice edits |
 | `polish_repeat_seconds` | `30` | A short dictation within this many seconds of the last short one is polished anyway, with the earlier transcripts given to the LLM so it can fix misrecognized words. `0` turns this off |
 | `screen_context` | `false` | When you start dictating, take a screenshot of the current window and send it to the LLM with the transcript, as context from around the input box. The screenshot goes to the LLM service you set up; if the model doesn't accept images, it is left out |
 | `insert_smart` | `true` | Context-aware insertion when there is text around the cursor |
 | `insert_min_seconds` / `insert_min_chars` | `10` / `12` | Shorter recordings / transcripts are inserted as-is without calling the LLM |
-| `vocab_enabled` | `true` | Correct transcripts with your vocabulary: repeated misrecognitions are replaced directly, others go to the LLM with the related entries |
+| `vocab_enabled` | `true` | Correct transcripts with your vocabulary: the LLM checks each possible misrecognition in its context and changes only real recognition errors. Needs an LLM API |
 | `learn_from_edits` | `true` | When you correct a word after it is typed, add the correction to the vocabulary |
 | `learn_mode` | `"hybrid"` | How to decide what to learn: `"mechanical"` compares locally only; `"hybrid"` compares locally and lets the LLM review each correction and trim it to the whole word; `"llm"` gives the whole edit to the LLM. The last two fall back to `"mechanical"` without an LLM API |
 | `learn_default` | `"accept"` | `"accept"` adds learned words right away, with an Undo notice; `"reject"` asks first and adds them only when you click Add |

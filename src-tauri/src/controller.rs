@@ -54,6 +54,9 @@ impl Drop for Task {
     fn drop(&mut self) {
         let left = self.ctl.in_flight.fetch_sub(1, Ordering::SeqCst) - 1;
         hotkeys::set_cancel_armed(left > 0);
+        if left == 0 {
+            crate::cli::cool();
+        }
     }
 }
 
@@ -107,6 +110,8 @@ impl Controller {
     fn begin_task(self: &Arc<Self>) -> Task {
         // 新的语音输入开始：结束对上一段文字的修改观察
         learn::stop_watching();
+        // 用启动慢的命令行工具调用 LLM 时，趁录音先把进程起好
+        crate::cli::warm(&self.config());
         self.in_flight.fetch_add(1, Ordering::SeqCst);
         hotkeys::set_cancel_armed(true);
         Task { ctl: self.clone(), epoch: self.epoch.load(Ordering::SeqCst) }
@@ -171,6 +176,24 @@ impl Controller {
     pub fn notify_error(&self, msg: &str) {
         sound::play(Cue::Error);
         notice::show(&self.app, msg);
+    }
+
+    /// LLM 调用失败（没登录、额度用完、超时、网络不通……）：文字照样输出，但要让用户知道这次没经过 LLM，
+    /// 否则看到的只是「润色没起作用」。一次语音输入里接连失败（词库检查、润色）只提示一次
+    fn notify_llm_failed(&self, error: &str) {
+        static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+        let mut last = LAST.lock().unwrap();
+        if last.is_some_and(|at| at.elapsed() < Duration::from_secs(10)) {
+            return;
+        }
+        *last = Some(Instant::now());
+        let error: String = error.chars().take(200).collect();
+        self.notify_error(&trf!(
+            "LLM 调用失败，这次输出的是没有润色的文字：{}",
+            "The LLM request failed, so this text was not polished: {}",
+            "LLM の呼び出しに失敗したため、整形していないテキストを出力しました: {}",
+            error
+        ));
     }
 
     fn set_tray(&self, state: TrayState) {
@@ -423,7 +446,7 @@ impl Controller {
             }
             Ok(text) => {
                 log::info!("Transcribed: {text}");
-                let (text, glossary) = self.apply_vocab(text, &cfg);
+                let text = self.fix_vocab(text, &cfg);
                 let ctx = self.caret_context(&cfg);
                 let short = match &ctx {
                     Some(_) => too_short(&text, seconds, cfg.insert_min_seconds, cfg.insert_min_chars),
@@ -433,8 +456,8 @@ impl Controller {
                 let earlier = if short.is_some() { self.earlier_attempts(started, &cfg) } else { Vec::new() };
                 let transcript = short.is_some().then(|| text.clone());
                 let text = match ctx {
-                    Some(ctx) => self.insert_in_context(text, short.as_deref(), &earlier, shot.as_ref(), &ctx, glossary.as_deref(), &cfg),
-                    None => self.maybe_polish(text, short.as_deref(), &earlier, shot.as_ref(), glossary.as_deref(), &cfg),
+                    Some(ctx) => self.insert_in_context(text, short.as_deref(), &earlier, shot.as_ref(), &ctx, &cfg),
+                    None => self.maybe_polish(text, short.as_deref(), &earlier, shot.as_ref(), &cfg),
                 };
                 if task.canceled() {
                     return;
@@ -458,15 +481,15 @@ impl Controller {
     // === 语音翻译 ===
     /// 把转写结果翻译成设置的目标语言并输出，再在悬浮条的位置弹出核对小窗（原文可改，改完重新翻译）
     fn output_translation(self: &Arc<Self>, text: String, shot: Option<&screen::Shot>, cfg: &Config, task: &Task) {
-        let (text, glossary) = self.apply_vocab(text, cfg);
+        let text = self.fix_vocab(text, cfg);
         let language = cfg.translate_language.trim().to_string();
         let mut view = translate_card::View { language: language.clone(), original: text.clone(), ..Default::default() };
-        if cfg.polish_api.trim().is_empty() {
+        if !cfg.llm_ready() {
             sound::play(Cue::Error);
-            view.error = tr("翻译要用到 LLM：请先在设置的「LLM 润色与修订」里填写 API", "Translation uses the LLM: set up its API under Settings → LLM polish & edit first", "翻訳には LLM を使います。先に設定の「LLM による整形と修正」で API を入力してください").into();
+            view.error = tr("翻译要用到 LLM：请先在设置的「LLM 润色与修订」里配置", "Translation uses the LLM: set it up under Settings → LLM polish & edit first", "翻訳には LLM を使います。先に設定の「LLM による整形と修正」で設定してください").into();
         } else {
             overlay::set(Mode::Polishing);
-            match llm::translate_text(&text, &language, shot, glossary.as_deref(), cfg) {
+            match llm::translate_text(&text, &language, shot, cfg) {
                 Ok(t) if !t.trim().is_empty() => {
                     if task.canceled() {
                         return;
@@ -531,8 +554,7 @@ impl Controller {
         }
         self.set_translate_language(language)?;
         let cfg = self.config();
-        let glossary = if cfg.vocab_enabled { vocab::glossary(&vocab::relevant(original)) } else { None };
-        let new = llm::translate_text(original, language, None, glossary.as_deref(), &cfg)
+        let new = llm::translate_text(original, language, None, &cfg)
             .map_err(|e| trf!("翻译失败：{e}", "Translation failed: {e}", "翻訳に失敗しました: {e}"))?;
         if new.trim().is_empty() {
             return Err(tr("LLM 没有返回译文", "The LLM returned no translation", "LLM から訳文が返されませんでした").into());
@@ -561,20 +583,37 @@ impl Controller {
         replaced.map(|_| new)
     }
 
-    /// 词库：高置信度的误识别写法直接替换；其余与识别结果相关的词条整理成给 LLM 的说明
-    fn apply_vocab(&self, text: String, cfg: &Config) -> (String, Option<String>) {
-        if !cfg.vocab_enabled {
-            return (text, None);
+    /// 词库纠正：找出识别结果里可疑的地方，让 LLM 逐处结合上下文判断，只改它判定为识别错误的（见 vocab.rs）。
+    /// 没有可疑的地方时不调用 LLM；没配置 LLM、调用失败时原样返回
+    fn fix_vocab(&self, text: String, cfg: &Config) -> String {
+        if !cfg.vocab_enabled || !cfg.llm_ready() {
+            return text;
         }
-        let (text, applied) = vocab::apply_confident(&text);
-        for (wrong, right) in &applied {
-            log::info!("Vocabulary: {wrong} -> {right}");
+        let suspects = vocab::suspects(&text);
+        if suspects.is_empty() {
+            return text;
         }
-        let glossary = vocab::glossary(&vocab::relevant(&text));
-        if glossary.is_some() {
-            log::info!("Vocabulary: related entries found, passing them to the LLM");
+        overlay::set(Mode::Polishing);
+        let started = Instant::now();
+        match llm::check_spots(&text, &suspects, cfg) {
+            Ok(choices) => {
+                let verdicts: Vec<String> = suspects
+                    .iter()
+                    .zip(&choices)
+                    .map(|(s, c)| match c {
+                        Some(term) => format!("{} -> {term}", s.found),
+                        None => format!("{} kept", s.found),
+                    })
+                    .collect();
+                log::info!("Vocabulary: {} spot(s) checked in {:?}: {}", suspects.len(), started.elapsed(), verdicts.join("; "));
+                vocab::apply(&text, &suspects, &choices)
+            }
+            Err(e) => {
+                log::warn!("Vocabulary check skipped: {e}");
+                self.notify_llm_failed(&e);
+                text
+            }
         }
-        (text, glossary)
     }
 
     /// 连续短语音：这次是短语音，上一次也是、且上一次出结果到这次开始录音不超过设定的秒数时，
@@ -603,30 +642,9 @@ impl Controller {
         }
     }
 
-    /// 文字较短、不值得整段润色时，若有相关词条，只按词库修正误识别的词
-    fn correct_terms(&self, text: String, glossary: Option<&str>, cfg: &Config) -> String {
-        let Some(glossary) = glossary.filter(|_| !cfg.polish_api.trim().is_empty()) else {
-            return text;
-        };
-        overlay::set(Mode::Polishing);
-        match llm::correct_terms(&text, glossary, cfg) {
-            Ok(t) if !t.is_empty() => {
-                if t != text {
-                    log::info!("Terms corrected: {t}");
-                }
-                t
-            }
-            Ok(_) => text,
-            Err(e) => {
-                log::warn!("Term correction skipped: {e}");
-                text
-            }
-        }
-    }
-
     /// 开启「按上下文插入」且已配置 LLM 时读取光标前后的文字；光标前后都没有内容时返回 None（按普通润色处理）
     fn caret_context(&self, cfg: &Config) -> Option<focus::CaretContext> {
-        if !cfg.insert_smart || cfg.polish_api.trim().is_empty() {
+        if !cfg.insert_smart || !cfg.llm_ready() {
             return None;
         }
         let ctx = focus::caret_context().filter(|c| !c.is_empty())?;
@@ -649,54 +667,52 @@ impl Controller {
         earlier: &[String],
         shot: Option<&screen::Shot>,
         ctx: &focus::CaretContext,
-        glossary: Option<&str>,
         cfg: &Config,
     ) -> String {
         if let Some(why) = short {
             if earlier.is_empty() {
                 log::info!("Context insertion skipped ({why})");
-                // 不走 LLM 插入（命中词库时仍按词库修正），西文单词之间的空格按前后文补上
-                let text = self.correct_terms(text, glossary, cfg);
+                // 不走 LLM 插入，西文单词之间的空格按前后文补上
                 return llm::fit_spacing(text.trim(), &ctx.before, &ctx.after);
             }
             log::info!("Repeated short dictation ({why}): inserting with the LLM, {} earlier attempt(s)", earlier.len());
         }
         overlay::set(Mode::Polishing);
-        match llm::insert_text(&text, &ctx.before, &ctx.after, earlier, shot, glossary, cfg) {
+        match llm::insert_text(&text, &ctx.before, &ctx.after, earlier, shot, cfg) {
             Ok(fragment) => {
                 log::info!("Insert in context: {fragment}");
                 fragment
             }
             Err(e) => {
                 log::warn!("Context insertion skipped: {e}");
+                self.notify_llm_failed(&e);
                 text
             }
         }
     }
 
-    /// LLM 润色（如果启用且已配置 API）；短语音（short 为原因，见 too_short）不值得润色，此时只按词库修正
-    /// （有相关词条时）。连续短语音（earlier 非空）照样润色，并附上之前几次的识别结果
+    /// LLM 润色（如果启用且已配置 API）；短语音（short 为原因，见 too_short）不值得润色。
+    /// 连续短语音（earlier 非空）照样润色，并附上之前几次的识别结果
     fn maybe_polish(
         &self,
         text: String,
         short: Option<&str>,
         earlier: &[String],
         shot: Option<&screen::Shot>,
-        glossary: Option<&str>,
         cfg: &Config,
     ) -> String {
-        if !cfg.polish || cfg.polish_api.trim().is_empty() {
-            return self.correct_terms(text, glossary, cfg);
+        if !cfg.polish || !cfg.llm_ready() {
+            return text;
         }
         if let Some(why) = short {
             if earlier.is_empty() {
                 log::info!("Polish skipped ({why})");
-                return self.correct_terms(text, glossary, cfg);
+                return text;
             }
             log::info!("Repeated short dictation ({why}): polishing, {} earlier attempt(s)", earlier.len());
         }
         overlay::set(Mode::Polishing);
-        match llm::polish_text(&text, earlier, shot, glossary, cfg) {
+        match llm::polish_text(&text, earlier, shot, cfg) {
             Ok(p) if !p.is_empty() && p != text => {
                 log::info!("Polished: {p}");
                 p
@@ -704,6 +720,7 @@ impl Controller {
             Ok(_) => text,
             Err(e) => {
                 log::warn!("Polish skipped: {e}");
+                self.notify_llm_failed(&e);
                 text
             }
         }
@@ -791,11 +808,10 @@ impl Controller {
                 return Ok(());
             }
             log::info!("Revision instruction: {instruction}");
-            let (instruction, _) = if cfg.vocab_enabled { vocab::apply_confident(&instruction) } else { (instruction, vec![]) };
-            let glossary = cfg.vocab_enabled.then(|| vocab::glossary(&vocab::relevant(&format!("{selected}\n{instruction}")))).flatten();
+            let instruction = self.fix_vocab(instruction, &cfg);
             overlay::set(Mode::Polishing);
             let shot = shot.and_then(screen::Pending::take);
-            let revised = llm::revise_text(&selected, &instruction, shot.as_ref(), glossary.as_deref(), &cfg)?;
+            let revised = llm::revise_text(&selected, &instruction, shot.as_ref(), &cfg)?;
             if canceled() {
                 return Ok(());
             }

@@ -301,7 +301,7 @@
           <span class="ico">&#xE8FB;</span>
           <div class="text">
             <div class="title" data-i18n="vocabEnabled.title">用词库纠正识别结果</div>
-            <div class="desc" data-i18n="vocabEnabled.desc">反复出现的误识别直接替换，其余交给 LLM 结合上下文判断</div>
+            <div class="desc" data-i18n="vocabEnabled.desc">需要配置 LLM：识别结果里可能是误识别的词，由 LLM 逐处结合上下文判断，确实识别错了才改成词库里的写法</div>
           </div>
           <div class="control">
             <label class="toggle"><input type="checkbox" data-key="vocab_enabled"><span></span></label>
@@ -387,6 +387,55 @@
           </div>
         </div>
         <div class="card">
+          <span class="ico">&#xE7F4;</span>
+          <div class="text">
+            <div class="title" data-i18n="llmSource.title">调用方式</div>
+            <div class="desc" id="llm-source-desc"></div>
+          </div>
+          <div class="control">
+            <select data-key="llm_source">
+              <optgroup label="命令行工具（订阅额度）" data-i18n-label="llmSource.groupCli">
+                <option value="claude">Claude Code</option>
+                <option value="codex">Codex</option>
+                <option value="antigravity">Antigravity</option>
+              </optgroup>
+              <optgroup label="模型 API（按 token 计费）" data-i18n-label="llmSource.groupApi">
+                <option value="api" data-i18n="llmSource.api">OpenAI 格式 API</option>
+              </optgroup>
+            </select>
+          </div>
+        </div>
+        <div class="card llm-claude">
+          <span class="ico">&#xE99A;</span>
+          <div class="text">
+            <div class="title" data-i18n="llmModel.title">模型名</div>
+            <div class="desc" data-i18n="claudeModel.desc">留空用 Claude Code 的默认模型；也可以填 sonnet、haiku 等（传给 claude 的 --model）。sonnet 又快又准</div>
+          </div>
+          <div class="control wide">
+            <input type="text" data-key="claude_model" spellcheck="false">
+          </div>
+        </div>
+        <div class="card llm-codex">
+          <span class="ico">&#xE99A;</span>
+          <div class="text">
+            <div class="title" data-i18n="llmModel.title">模型名</div>
+            <div class="desc" data-i18n="codexModel.desc">留空用 Codex 的默认模型；也可以填模型名（传给 codex 的 --model）</div>
+          </div>
+          <div class="control wide">
+            <input type="text" data-key="codex_model" spellcheck="false">
+          </div>
+        </div>
+        <div class="card llm-antigravity">
+          <span class="ico">&#xE99A;</span>
+          <div class="text">
+            <div class="title" data-i18n="llmModel.title">模型名</div>
+            <div class="desc" data-i18n="antigravityModel.desc">留空用 Antigravity 的默认模型；也可以填模型名（传给 agy 的 --model，可用的见 agy models）</div>
+          </div>
+          <div class="control wide">
+            <input type="text" data-key="antigravity_model" spellcheck="false">
+          </div>
+        </div>
+        <div class="card llm-api">
           <span class="ico">&#xE71B;</span>
           <div class="text">
             <div class="title" data-i18n="api.title">API 地址</div>
@@ -396,7 +445,7 @@
             <input type="text" data-key="polish_api" placeholder="https://api.openai.com/v1" spellcheck="false">
           </div>
         </div>
-        <div class="card">
+        <div class="card llm-api">
           <span class="ico">&#xE192;</span>
           <div class="text">
             <div class="title">API Key</div>
@@ -407,7 +456,7 @@
             <button class="btn icon-btn reveal-btn" data-target="api-key" data-i18n-title="btn.reveal" title="显示 / 隐藏">&#xE7B3;</button>
           </div>
         </div>
-        <div class="card">
+        <div class="card llm-api">
           <span class="ico">&#xE99A;</span>
           <div class="text">
             <div class="title" data-i18n="llmModel.title">模型名</div>
@@ -421,7 +470,7 @@
           <span class="ico">&#xEC4A;</span>
           <div class="text">
             <div class="title" data-i18n="noThink.title">关闭思考</div>
-            <div class="desc" data-i18n="noThink.desc">通过 API 参数让推理模型跳过思考过程，明显降低延迟；不支持的服务会自动忽略</div>
+            <div class="desc" data-i18n="noThink.desc">让推理模型跳过或尽量少思考，明显降低延迟。API 通过参数关闭，不支持的服务会自动忽略；命令行工具把思考强度调到最低</div>
           </div>
           <div class="control">
             <label class="toggle"><input type="checkbox" data-key="polish_no_think"><span></span></label>
