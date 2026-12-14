@@ -1,5 +1,5 @@
 //! 从用户的手动修改中学习：识别结果粘贴进输入框后，观察这段文字被改成了什么，
-//! 比对出「误识别 → 正确写法」存入词库（vocab.rs），并弹出可撤销的提示（learned_card.rs）
+//! 找出改正的专有名词和术语，静默存入词库（vocab.rs）
 //!
 //! 流程：
 //! 1. 粘贴后记下输入框全文，用插入位置前后的原文作为锚点，之后每 0.5 秒、以及每次按键后，重新定位这段文字。
@@ -7,28 +7,22 @@
 //! 2. 观察结束时比对一次：焦点离开输入框、输入框被清空（聊天发送）、开始下一次语音输入、或观察满 3 分钟。
 //!    不在「停下几秒」时比对：用输入法打字时，还没选字的拼音、假名留在输入框里，停下想一想很正常，
 //!    这时比对会把拼音当成改正。结束时还残留着没选字的内容（见 composing）的话，用之前最后一版没有残留的
-//! 3. 比对按字（中文）/ 按词（西文）进行，只看「替换」；中文的改动扩展到完整的词（jieba 分词），
-//!    改动太大（整句重写）、纯增删、只改标点大小写、含数字的都不算
-//! 4. 按设置的学习方式（learn_mode）决定学哪些（LLM 给的词条必须真的来自这次修改；没配置 LLM 或调用失败时按本地比对）：
-//!    - 本地比对：读音相似度 ≥ 0.75 的直接学，更低的视为用户改了主意
-//!    - 本地比对 + LLM 把关：本地找出的候选全部交给 LLM，由它判断该不该学，并把词条整理成完整的词
-//!    - 完全交给 LLM：整段修改交给 LLM 找出纠正
-//! 5. 学到的词条按设置（learn_default）直接入库并提供撤销，或者先询问、用户点「添加」才入库
+//! 3. 改动太大（整句重写、输入框清空后的占位文字）、没有替换任何文字（纯增删）的不学
+//! 4. 整段修改交给 LLM（llm::find_terms）：只有「纠正了识别错误，且改对的是专有名词或术语」的才学。
+//!    改对的是常用词（「全线」改成「权限」）不学：那要靠每次结合上下文判断，记下来反而会在用户真说「全线」时改错。
+//!    LLM 给的词对必须真的来自这次修改（见 grounded），只改大小写、数字写法、整句的都不算（见 acceptable）
+//!
+//! 用户不用确认：学到的词条只在读音对得上时才会被带进提示词，而且由 LLM 结合上下文决定用不用，学错一个代价很小；
+//! 设置页可以查看和删除
 
 use crate::config::Config;
 use crate::focus::TextWatch;
-use crate::phonetic::{self, is_cjk};
-use crate::{learned_card, llm};
+use crate::phonetic::is_cjk;
+use crate::{llm, vocab};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant};
-use tauri::AppHandle;
-
-/// 只用本地比对时：读音相似度达到这个值认定为识别错误，更低的视为用户改了主意
-const ACCEPT: f32 = 0.75;
-/// 常见的虚词用字：以它们开头或结尾的词（在于、作为、服务于）不并进词条
-const FUNCTION_CHARS: &[char] = &['在', '于', '为', '的', '了', '和', '与', '及', '对', '把', '被', '从', '向', '是', '给', '让', '将', '而', '或', '也', '都', '就', '又', '还', '很', '着', '过'];
 
 const POLL: Duration = Duration::from_millis(500);
 /// 检查有没有按键的间隔
@@ -50,15 +44,8 @@ pub fn stop_watching() {
     GENERATION.fetch_add(1, Ordering::SeqCst);
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct Correction {
-    pub wrong: String,
-    pub right: String,
-    pub score: f32,
-}
-
 /// 粘贴完成后调用：在后台观察焦点输入框里这段文字的修改
-pub fn watch(app: AppHandle, inserted: String, cfg: Config) {
+pub fn watch(inserted: String, cfg: Config) {
     let inserted = inserted.trim().replace("\r\n", "\n");
     if inserted.chars().count() < 2 {
         return;
@@ -72,7 +59,7 @@ pub fn watch(app: AppHandle, inserted: String, cfg: Config) {
             return;
         };
         let timing = Timing { poll: POLL, tick: TICK, key_delay: KEY_DELAY, min_gap: MIN_GAP, gone: GONE, max: MAX_WATCH };
-        observe(&w, &inserted, &GENERATION, generation, timing, |old, new| process(&app, old, new, &cfg));
+        observe(&w, &inserted, &GENERATION, generation, timing, |old, new| process(old, new, &cfg));
     });
 }
 
@@ -223,100 +210,51 @@ fn region<'a>(s: &'a str, prefix: &str, suffix: &str) -> Option<&'a str> {
     Some(&s[a..b])
 }
 
-/// 怎样判断一处修改该不该学（config.learn_mode）
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) enum Mode {
-    /// 只用本地比对：读音相似度够高的直接学
-    Mechanical,
-    /// 本地比对找出候选，LLM 把关并整理词条
-    Hybrid,
-    /// 整段修改交给 LLM 判断
-    Llm,
-}
-
-impl Mode {
-    fn of(cfg: &Config) -> Mode {
-        if !cfg.llm_ready() {
-            return Mode::Mechanical;
-        }
-        match cfg.learn_mode.as_str() {
-            "mechanical" => Mode::Mechanical,
-            "llm" => Mode::Llm,
-            _ => Mode::Hybrid,
-        }
+/// 比对一次修改，把改正的专有名词静默存入词库（见 vocab.rs）；词条被改回误识别写法的记下来。没配置 LLM 时不学：
+/// 只靠本地比对分不出改对的是专有名词还是常用词
+fn process(old: &str, new: &str, cfg: &Config) {
+    // 用户把 Aoide 改成的词条又改回去了：记下来，那种误识别写法以后少用（见 vocab::reverted）
+    if cfg.vocab_enabled {
+        vocab::reverted(old, new);
+    }
+    if !cfg.llm_ready() {
+        return;
+    }
+    for (wrong, right) in decide(old, new, |old, new| llm::find_terms(old, new, cfg)) {
+        log::info!("Learn: term {right:?} (recognized as {wrong:?})");
+        vocab::learn(&wrong, &right);
     }
 }
 
-/// 比对一次修改，把认定为识别错误的纠正存入词库（或按设置先询问）并弹出提示
-fn process(app: &AppHandle, old: &str, new: &str, cfg: &Config) {
-    let learned = decide(old, new, Mode::of(cfg), |candidates| llm::review_corrections(old, new, candidates, cfg));
-    if !learned.is_empty() {
-        learned_card::show(app, learned, cfg.learn_default == "reject");
-    }
-}
-
-/// 决定从一次修改里学哪些词条。review 是 LLM 审查：传入本地比对的候选（纯 LLM 方式为 None），
-/// 返回 LLM 整理好的词对；LLM 调用失败时退回本地比对的结果
-pub(crate) fn decide(
-    old: &str,
-    new: &str,
-    mode: Mode,
-    review: impl FnOnce(Option<&[(String, String)]>) -> Result<Vec<(String, String)>, String>,
-) -> Vec<Correction> {
+/// 决定从一次修改里学哪些词条，返回「识别结果里的写法 → 词条」。find 是 LLM 审查：
+/// 找出修改里改对的专有名词、术语，返回的词对由这里核对确实来自这次修改；调用失败时什么都不学
+pub(crate) fn decide(old: &str, new: &str, find: impl FnOnce(&str, &str) -> Result<Vec<(String, String)>, String>) -> Vec<(String, String)> {
     if rewritten(old, new) {
         log::info!("Learn: the text was mostly rewritten or replaced, nothing to learn");
         return Vec::new();
     }
-    let candidates = extract_corrections(old, new);
-    for c in &candidates {
-        log::info!("Learn: candidate {:?} -> {:?} (score {:.2})", c.wrong, c.right, c.score);
+    if !changes(old, new).2 {
+        return Vec::new(); // 没有替换任何文字（纯增删），不可能是纠正
     }
-    let mechanical = || -> Vec<Correction> { candidates.iter().filter(|c| c.score >= ACCEPT).cloned().collect() };
-    let reviewed = match mode {
-        Mode::Mechanical => return log_result(mode, mechanical()),
-        Mode::Hybrid => {
-            // 候选全部交给 LLM：本地的读音相似度对音译（克劳德 → Claude）估得偏低，不能先用它筛掉
-            if candidates.is_empty() {
-                return Vec::new();
-            }
-            let asked: Vec<(String, String)> = candidates.iter().map(|c| (c.wrong.clone(), c.right.clone())).collect();
-            review(Some(&asked))
-        }
-        Mode::Llm => {
-            if !changes(old, new).2 {
-                return Vec::new(); // 没有替换任何文字（纯增删），不可能是纠正
-            }
-            review(None)
+    let pairs = match find(old, new) {
+        Ok(pairs) => pairs,
+        Err(e) => {
+            log::warn!("Learn: LLM review failed, nothing learned: {e}");
+            return Vec::new();
         }
     };
-    match reviewed {
-        Ok(pairs) => {
-            let mut out: Vec<Correction> = Vec::new();
-            for (wrong, right) in pairs {
-                let (wrong, right) = tidy(&wrong, &right);
-                if !acceptable(&wrong, &right) || !grounded(old, new, &wrong, &right) {
-                    log::info!("Learn: LLM entry {wrong:?} -> {right:?} dropped (not from this edit)");
-                    continue;
-                }
-                if out.iter().all(|c| c.wrong != wrong || c.right != right) {
-                    let score = phonetic::similarity(&wrong, &right);
-                    out.push(Correction { wrong, right, score });
-                }
-            }
-            log_result(mode, out)
+    let mut out: Vec<(String, String)> = Vec::new();
+    for (wrong, right) in pairs {
+        let (wrong, right) = tidy(&wrong, &right);
+        if !acceptable(&wrong, &right) || !grounded(old, new, &wrong, &right) {
+            log::info!("Learn: LLM entry {wrong:?} -> {right:?} dropped (not from this edit)");
+            continue;
         }
-        Err(e) => {
-            log::warn!("Learn: LLM review failed, using the local comparison: {e}");
-            log_result(Mode::Mechanical, mechanical())
+        if !out.iter().any(|(w, r)| *w == wrong && *r == right) {
+            out.push((wrong, right));
         }
     }
-}
-
-fn log_result(mode: Mode, learned: Vec<Correction>) -> Vec<Correction> {
-    for c in &learned {
-        log::info!("Learn: {:?} -> {:?} accepted ({mode:?})", c.wrong, c.right);
-    }
-    learned
+    out
 }
 
 /// 按字比对：返回原文、改后文字里各个字是否被改动过，以及有没有「替换」（同一处既删又加）
@@ -430,191 +368,50 @@ fn rewritten(old: &str, new: &str) -> bool {
     changed_old.max(changed_new) * 2 > os.len().max(ns.len()).max(1)
 }
 
-/// 比对识别结果和用户改后的版本，找出可能是「纠正识别错误」的替换
-pub fn extract_corrections(old: &str, new: &str) -> Vec<Correction> {
-    let (oc, nc): (Vec<char>, Vec<char>) = (old.chars().collect(), new.chars().collect());
-    let (ot, nt) = (tokens(&oc), tokens(&nc));
-    let text = |chars: &[char], (a, b): (usize, usize)| chars[a..b].iter().collect::<String>();
-    let os: Vec<String> = ot.iter().map(|&r| text(&oc, r)).collect();
-    let ns: Vec<String> = nt.iter().map(|&r| text(&nc, r)).collect();
-    let ops = similar::capture_diff_slices(similar::Algorithm::Myers, &os, &ns);
-
-    if rewritten(old, new) {
-        return Vec::new();
-    }
-
-    // 相邻的非相等操作合并成一处修改
-    let mut hunks: Vec<(std::ops::Range<usize>, std::ops::Range<usize>)> = Vec::new();
-    let mut open = false;
-    for op in &ops {
-        let (tag, o, n) = op.as_tag_tuple();
-        if tag == similar::DiffTag::Equal {
-            open = false;
-        } else if open {
-            let last = hunks.last_mut().unwrap();
-            last.0.end = o.end;
-            last.1.end = n.end;
-        } else {
-            hunks.push((o, n));
-            open = true;
-        }
-    }
-
-    let mut out = Vec::new();
-    for (o, n) in hunks {
-        if o.is_empty() || n.is_empty() {
-            continue; // 纯增删
-        }
-        let (mut oa, mut ob) = (ot[o.start].0, ot[o.end - 1].1);
-        let (mut na, mut nb) = (nt[n.start].0, nt[n.end - 1].1);
-        // 读音相似度只比较实际改动的部分；下面扩展出来的上下文两边相同，算进去会抬高分数
-        let core_wrong: String = oc[oa..ob].iter().collect();
-        let core_right: String = nc[na..nb].iter().collect();
-        // 中文的改动扩展到完整的词：只改了「到→导」时，要学的是「思维到图 → 思维导图」。
-        // 分词可能把专有名词切碎（思维 / 导图），只有两个字时再并入相邻的词（先左后右）；三个字的（王建国）已经是完整的词。
-        // 只并入两个字以上、不带虚词的词：并入「在」「图」「作为」「服务于」只会让词条变得别扭
-        if nc[na..nb].iter().any(|&c| is_cjk(c)) {
-            let new_text: String = nc.iter().collect();
-            let words = jieba().cut(&new_text, true);
-            let hit: Vec<usize> = (0..words.len()).filter(|&i| words[i].start < nb && words[i].end > na).collect();
-            let (mut first, mut last) = (hit.first().copied().unwrap_or(0), hit.last().copied().unwrap_or(0));
-            let joinable = |i: usize| {
-                let w = words[i].word;
-                w.chars().count() >= 2 && w.chars().all(is_cjk) && !w.starts_with(FUNCTION_CHARS) && !w.ends_with(FUNCTION_CHARS)
-            };
-            while !hit.is_empty() && words[last].end - words[first].start < 3 {
-                if first > 0 && joinable(first - 1) {
-                    first -= 1;
-                } else if last + 1 < words.len() && joinable(last + 1) {
-                    last += 1;
-                } else {
-                    break;
-                }
-            }
-            let (ea, eb) = if hit.is_empty() { (na, nb) } else { (words[first].start, words[last].end) };
-            let (left, right) = (na - ea, eb - nb);
-            // 扩展出来的部分在改前改后必须一致（来自未改动的上下文），且词不能太长
-            if left <= oa && ob + right <= oc.len() && eb - ea <= 10
-                && oc[oa - left..oa] == nc[ea..na] && oc[ob..ob + right] == nc[nb..eb]
-            {
-                (oa, ob, na, nb) = (oa - left, ob + right, ea, eb);
-            }
-        }
-        let (wrong, right) = tidy(&oc[oa..ob].iter().collect::<String>(), &nc[na..nb].iter().collect::<String>());
-        // 只改大小写、只改数字写法（三 → 3）都不算识别错误；词条也不能太短太长
-        if !acceptable(&wrong, &right) {
-            continue;
-        }
-        let score = phonetic::similarity(&trim_marks(&core_wrong), &trim_marks(&core_right));
-        out.push(Correction { wrong, right, score });
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn pairs(old: &str, new: &str) -> Vec<(String, String)> {
-        extract_corrections(old, new).into_iter().map(|c| (c.wrong, c.right)).collect()
-    }
-
-    #[test]
-    fn extracts_corrected_words() {
-        // 只改了一个字，扩展成完整的词
-        assert_eq!(pairs("我用思维到图整理了一下需求", "我用思维导图整理了一下需求"), [("思维到图".into(), "思维导图".into())]);
-        // 中文音译改成英文专有名词
-        assert_eq!(pairs("今天试了一下奥伊德的语音输入", "今天试了一下Aoide的语音输入"), [("奥伊德".into(), "Aoide".into())]);
-        // 英文单词
-        assert_eq!(pairs("this app is built with tori and rust", "this app is built with Tauri and rust"), [("tori".into(), "Tauri".into())]);
-        // 所有格不进词条
-        assert_eq!(pairs("the Transancellous office said no", "the Chancellor's office said no"), [("Transancellous".into(), "Chancellor".into())]);
-        let c = extract_corrections("我用思维到图整理了一下需求", "我用思维导图整理了一下需求");
-        assert!(c[0].score >= ACCEPT);
-    }
-
-    #[test]
-    fn ignores_non_corrections() {
-        // 整句重写
-        assert!(pairs("明天下午三点开会", "改到后天上午吧").is_empty());
-        // 纯增删、只改标点、只改大小写、数字写法
-        assert!(pairs("明天开会", "明天下午开会").is_empty());
-        assert!(pairs("明天开会。", "明天开会！").is_empty());
-        assert!(pairs("hello world", "Hello world").is_empty());
-        assert!(pairs("下午三点开会", "下午3点开会").is_empty());
-    }
-
-    #[test]
-    fn scores_changed_minds_low() {
-        let c = extract_corrections("我们明天下午去公司开会讨论", "我们明天晚上去公司开会讨论");
-        assert_eq!(c.len(), 1);
-        assert!(c[0].score < 0.45, "{c:?}");
-    }
-
-    #[test]
-    fn does_not_join_function_words() {
-        // 「净值」只有两个字，但左边是「在」、右边是「图」「作为」，都不该并进词条
-        for (old, new) in [
-            ("我们来看一下在静止曲线上的表现", "我们来看一下在净值曲线上的表现"),
-            ("把静值图作为主要的展示", "把净值图作为主要的展示"),
-            ("这些都是服务于静值的", "这些都是服务于净值的"),
-        ] {
-            let got = pairs(old, new);
-            assert_eq!(got.len(), 1, "{got:?}");
-            let (wrong, right) = &got[0];
-            assert!(!wrong.contains('在') && !right.contains("作为") && !right.contains("服务"), "{got:?}");
-            assert!(right.contains("净值"), "{got:?}");
-        }
-    }
-
-    fn decided(old: &str, new: &str, mode: Mode, answer: Result<Vec<(&str, &str)>, &str>) -> (Vec<(String, String)>, Option<Option<Vec<(String, String)>>>) {
-        let mut asked = None;
-        let got = decide(old, new, mode, |c| {
-            asked = Some(c.map(<[_]>::to_vec));
+    fn decided(old: &str, new: &str, answer: Result<Vec<(&str, &str)>, &str>) -> (Vec<(String, String)>, bool) {
+        let mut asked = false;
+        let got = decide(old, new, |_, _| {
+            asked = true;
             answer.map(|v| v.into_iter().map(|(w, r)| (w.into(), r.into())).collect()).map_err(String::from)
         });
-        (got.into_iter().map(|c| (c.wrong, c.right)).collect(), asked)
+        (got, asked)
     }
 
     #[test]
-    fn decides_by_mode() {
+    fn learns_what_the_llm_finds() {
         let (old, new) = ("我们来看一下在静止曲线上的表现", "我们来看一下在净值曲线上的表现");
-        // 本地比对：不问 LLM
-        let (got, asked) = decided(old, new, Mode::Mechanical, Ok(vec![]));
-        assert_eq!(asked, None);
-        assert_eq!(got.len(), 1);
-        // 本地比对 + LLM：候选交给 LLM，采用 LLM 整理后的词条
-        let (got, asked) = decided(old, new, Mode::Hybrid, Ok(vec![("静止", "净值")]));
-        assert!(matches!(asked, Some(Some(ref c)) if c.len() == 1), "{asked:?}");
-        assert_eq!(got, [("静止".into(), "净值".into())]);
-        // LLM 拒绝：什么都不学
-        assert!(decided(old, new, Mode::Hybrid, Ok(vec![])).0.is_empty());
-        // 完全交给 LLM：不带候选
-        let (got, asked) = decided(old, new, Mode::Llm, Ok(vec![("静止曲线", "净值曲线")]));
-        assert_eq!(asked, Some(None));
+        let (got, asked) = decided(old, new, Ok(vec![("静止曲线", "净值曲线")]));
+        assert!(asked);
         assert_eq!(got, [("静止曲线".into(), "净值曲线".into())]);
-        // LLM 出错：退回本地比对
-        let (got, _) = decided(old, new, Mode::Llm, Err("timeout"));
-        assert_eq!(got.len(), 1);
+        // LLM 判断不是专有名词（没给）、调用出错：什么都不学
+        assert!(decided(old, new, Ok(vec![])).0.is_empty());
+        assert!(decided(old, new, Err("timeout")).0.is_empty());
+        // 所有格不进词条
+        let got = decided("the Transancellous office said no", "the Chancellor's office said no", Ok(vec![("Transancellous", "Chancellor's")])).0;
+        assert_eq!(got, [("Transancellous".into(), "Chancellor".into())]);
     }
 
     #[test]
     fn drops_llm_entries_not_from_the_edit() {
         let (old, new) = ("我们来看一下在静止曲线上的表现", "我们来看一下在净值曲线上的表现");
-        // 编出来的、没改动过的部分、只改大小写的
+        // 编出来的、没改动过的部分
         let answer = vec![("静止", "禁止"), ("表现", "表演"), ("曲线", "曲线图"), ("看一下", "看一看")];
-        assert!(decided(old, new, Mode::Llm, Ok(answer)).0.is_empty());
-        // 整段被换掉（输入框清空后的占位文字）：完全交给 LLM 时也不问
-        let (got, asked) = decided("既然你都发现有错了，那你就把它修了吧", "Queue another message", Mode::Llm, Ok(vec![("你", "message")]));
-        assert!(got.is_empty() && asked.is_none());
+        assert!(decided(old, new, Ok(answer)).0.is_empty());
+        // 整段被换掉（输入框清空后的占位文字）：不问
+        let (got, asked) = decided("既然你都发现有错了，那你就把它修了吧", "Queue another message", Ok(vec![("你", "message")]));
+        assert!(got.is_empty() && !asked);
         // 整句当词条
-        assert!(decided("帮我提交并且推送到远程", "帮我提交并且推到远程，谢谢", Mode::Llm, Ok(vec![("推送到远程", "推到远程，谢谢")])).0.is_empty());
-        // 纯增删：完全交给 LLM 时也不问
-        let (got, asked) = decided("明天开会", "明天下午开会", Mode::Llm, Ok(vec![("开会", "下午开会")]));
-        assert!(got.is_empty() && asked.is_none());
-        // 读音差得远的候选也交给 LLM（音译的相似度本地估得偏低），由它拒绝
-        let (got, asked) = decided("让克劳德帮我检查一下代码", "让Claude帮我检查一下代码", Mode::Hybrid, Ok(vec![]));
-        assert!(got.is_empty() && matches!(asked, Some(Some(ref c)) if c.len() == 1), "{asked:?}");
+        assert!(decided("帮我提交并且推送到远程", "帮我提交并且推到远程，谢谢", Ok(vec![("推送到远程", "推到远程，谢谢")])).0.is_empty());
+        // 纯增删：不问
+        let (got, asked) = decided("明天开会", "明天下午开会", Ok(vec![("开会", "下午开会")]));
+        assert!(got.is_empty() && !asked);
+        // 只改大小写、数字写法
+        assert!(decided("hello world", "Hello world", Ok(vec![("hello", "Hello")])).0.is_empty());
+        assert!(decided("下午三点开会", "下午3点开会", Ok(vec![("三", "3")])).0.is_empty());
     }
 
     /// 按时间变化的输入框：script 为 (从开始算起的毫秒数, 文字, 焦点是否还在)，取最近一个已到时间的状态；

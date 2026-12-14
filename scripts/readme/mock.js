@@ -29,7 +29,7 @@
       device: "gpu", mute_while_recording: true, polish: true, polish_api: "https://api.openai.com/v1",
       polish_api_key: "sk-example", polish_model: "gpt-4o-mini", polish_no_think: true, polish_min_chars: 12,
       polish_min_seconds: 10, style_prompt: "", polish_prompt: "", revise_prompt: "", insert_prompt: "", translate_prompt: "",
-      insert_smart: true, insert_min_seconds: 10, insert_min_chars: 12, vocab_enabled: true, learn_from_edits: true, auto_check_updates: true,
+      insert_smart: true, insert_min_seconds: 10, insert_min_chars: 12, vocab_enabled: true, learn_from_edits: true, vocab_max_terms: 300, auto_check_updates: true,
     },
     models,
     default_model_dir: "C:\\Users\\you\\AppData\\Local\\Aoide\\models",
@@ -44,7 +44,7 @@
       model: "sense-voice", model_dir: "", language: "auto", max_duration: 90, min_duration: 3,
       device: "gpu", mute_while_recording: true, polish: true, polish_api: "", polish_api_key: "", polish_model: "",
       polish_no_think: true, polish_min_chars: 12, polish_min_seconds: 10, style_prompt: "", polish_prompt: "", revise_prompt: "", insert_prompt: "", translate_prompt: "",
-      insert_smart: true, insert_min_seconds: 10, insert_min_chars: 12, vocab_enabled: true, learn_from_edits: true, auto_check_updates: true,
+      insert_smart: true, insert_min_seconds: 10, insert_min_chars: 12, vocab_enabled: true, learn_from_edits: true, vocab_max_terms: 300, auto_check_updates: true,
     },
     default_style_prompt: "…",
     default_polish_prompt: "…",
@@ -63,18 +63,12 @@
   });
 
   const vocab = [
-    { id: 3, term: "Aoide", manual: true, enabled: true, variants: [{ text: pick({ zh: "奥伊德", en: "Aida", ja: "あおいで" }), count: 0, manual: true }] },
-    { id: 2, term: pick({ zh: "思维导图", en: "Tauri", ja: "議事録" }), manual: false, enabled: true,
-      variants: [{ text: pick({ zh: "思维到图", en: "tori", ja: "義事録" }), count: 2, manual: false }] },
-    { id: 1, term: "SenseVoice", manual: true, enabled: true, variants: [] },
+    { id: 3, text: "Aoide", manual: true, heard: [{ text: pick({ zh: "奥伊德", en: "Aida", ja: "あおいで" }), fixes: 0, keeps: 0, manual: true }], last_seen: 0 },
+    { id: 2, text: pick({ zh: "林汐", en: "Siobhan", ja: "詩織" }), manual: false,
+      heard: [{ text: pick({ zh: "林希", en: "Shivon", ja: "志織" }), fixes: 2, keeps: 0, manual: false }], last_seen: 0 },
+    { id: 1, text: "SenseVoice", manual: true, heard: [], last_seen: 0 },
   ];
-  const responses = { get_settings: settings, list_models: models, get_ui_language: lang, get_result: result, get_vocab: vocab,
-    // 词条入库提示（learned.html）：和演示动图里学到的是同一个词
-    get_learned: { ask: false, items: [pick({
-      zh: { wrong: "林希", right: "林汐", count: 1 },
-      en: { wrong: "Shivon", right: "Siobhan", count: 1 },
-      ja: { wrong: "志織", right: "詩織", count: 1 },
-    })] } };
+  const responses = { get_settings: settings, list_models: models, get_ui_language: lang, get_result: result, get_vocab: vocab };
   window.__TAURI__ = {
     core: { invoke: async (cmd) => responses[cmd] ?? null },
     event: { listen: async () => {} },

@@ -318,7 +318,6 @@ kbd {
 .vocab-head { display: flex; align-items: flex-end; justify-content: space-between; gap: 12px; }
 .vocab-head h2 { margin-bottom: 8px; }
 .vocab-head input { width: 200px; margin-bottom: 6px; }
-.vocab-entry.off .title, .vocab-entry.off .chips { opacity: 0.5; }
 .vocab-entry .title { display: flex; align-items: center; gap: 8px; font-weight: 600; }
 .badge { font-size: 11px; font-weight: 400; padding: 0 6px; border-radius: 4px; background: var(--control-hover); color: var(--muted); }
 .chips { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }

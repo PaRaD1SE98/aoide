@@ -7,7 +7,7 @@ use crate::hotkeys::{self, HotkeyEvent};
 use crate::transcriber::Transcriber;
 use crate::tray::{self, TrayState};
 use crate::overlay::{self, Mode};
-use crate::{learned_card, notice, result_card, translate_card};
+use crate::{notice, result_card, translate_card};
 use crate::{input, mute};
 use crate::i18n::tr;
 use crate::{clipboard, focus, learn, llm, models, screen, trf, vocab};
@@ -234,7 +234,7 @@ impl Controller {
         hotkeys::install(tx);
         let cfg = self.config();
         hotkeys::update(&cfg.hotkey, &cfg.revise_hotkey, &cfg.revise_stop_hotkey, &cfg.cancel_hotkey, &cfg.translate_hotkey);
-        vocab::set_size_limit(u64::from(cfg.vocab_max_kb) * 1024);
+        vocab::set_limit(cfg.vocab_max_terms);
 
         let me = self.clone();
         thread::spawn(move || {
@@ -276,7 +276,6 @@ impl Controller {
                     }
                     HotkeyEvent::Dismiss => {
                         result_card::close(&me.app);
-                        learned_card::close(&me.app);
                         if translate_card::is_review_open() {
                             translate_card::close(&me.app);
                         }
@@ -317,8 +316,8 @@ impl Controller {
     pub fn apply_config(self: &Arc<Self>, new: Config) {
         let old = std::mem::replace(&mut *self.config.write().unwrap(), new.clone());
         hotkeys::update(&new.hotkey, &new.revise_hotkey, &new.revise_stop_hotkey, &new.cancel_hotkey, &new.translate_hotkey);
-        if old.vocab_max_kb != new.vocab_max_kb {
-            vocab::set_size_limit(u64::from(new.vocab_max_kb) * 1024);
+        if old.vocab_max_terms != new.vocab_max_terms {
+            vocab::set_limit(new.vocab_max_terms);
             let _ = self.app.emit("vocab-changed", ());
         }
         // 打开屏幕上下文时请求截图的权限（macOS 的屏幕录制），没有的话提示用户去开
@@ -446,7 +445,7 @@ impl Controller {
             }
             Ok(text) => {
                 log::info!("Transcribed: {text}");
-                let text = self.fix_vocab(text, &cfg);
+                let found = self.find_terms(&text, &cfg);
                 let ctx = self.caret_context(&cfg);
                 let short = match &ctx {
                     Some(_) => too_short(&text, seconds, cfg.insert_min_seconds, cfg.insert_min_chars),
@@ -455,17 +454,19 @@ impl Controller {
                 // 连续短语音：前面连着几次也是短语音时，这次也交给 LLM，并附上之前的识别结果
                 let earlier = if short.is_some() { self.earlier_attempts(started, &cfg) } else { Vec::new() };
                 let transcript = short.is_some().then(|| text.clone());
-                let text = match ctx {
-                    Some(ctx) => self.insert_in_context(text, short.as_deref(), &earlier, shot.as_ref(), &ctx, &cfg),
-                    None => self.maybe_polish(text, short.as_deref(), &earlier, shot.as_ref(), &cfg),
+                let (text, judged) = match ctx {
+                    Some(ctx) => self.insert_in_context(text, short.as_deref(), &earlier, &found, shot.as_ref(), &ctx, &cfg),
+                    None => self.maybe_polish(text, short.as_deref(), &earlier, &found, shot.as_ref(), &cfg),
                 };
                 if task.canceled() {
                     return;
                 }
+                // 给用到的词条加分；LLM 判断过的误识别写法，记下这次改没改（见 vocab::record）
+                vocab::record(&found, &text, &judged);
                 let pasted = self.output_text(&text);
                 self.remember_attempt(transcript, !earlier.is_empty());
                 if pasted && cfg.learn_from_edits {
-                    learn::watch(self.app.clone(), text, cfg.clone());
+                    learn::watch(text, cfg.clone());
                 }
                 self.flash_done();
             }
@@ -481,7 +482,7 @@ impl Controller {
     // === 语音翻译 ===
     /// 把转写结果翻译成设置的目标语言并输出，再在悬浮条的位置弹出核对小窗（原文可改，改完重新翻译）
     fn output_translation(self: &Arc<Self>, text: String, shot: Option<&screen::Shot>, cfg: &Config, task: &Task) {
-        let text = self.fix_vocab(text, cfg);
+        let found = self.find_terms(&text, cfg);
         let language = cfg.translate_language.trim().to_string();
         let mut view = translate_card::View { language: language.clone(), original: text.clone(), ..Default::default() };
         if !cfg.llm_ready() {
@@ -489,7 +490,7 @@ impl Controller {
             view.error = tr("翻译要用到 LLM：请先在设置的「LLM 润色与修订」里配置", "Translation uses the LLM: set it up under Settings → LLM polish & edit first", "翻訳には LLM を使います。先に設定の「LLM による整形と修正」で設定してください").into();
         } else {
             overlay::set(Mode::Polishing);
-            match llm::translate_text(&text, &language, shot, cfg) {
+            match llm::translate_text(&text, &language, &found.terms, shot, cfg) {
                 Ok(t) if !t.trim().is_empty() => {
                     if task.canceled() {
                         return;
@@ -554,7 +555,8 @@ impl Controller {
         }
         self.set_translate_language(language)?;
         let cfg = self.config();
-        let new = llm::translate_text(original, language, None, &cfg)
+        let found = self.find_terms(original, &cfg);
+        let new = llm::translate_text(original, language, &found.terms, None, &cfg)
             .map_err(|e| trf!("翻译失败：{e}", "Translation failed: {e}", "翻訳に失敗しました: {e}"))?;
         if new.trim().is_empty() {
             return Err(tr("LLM 没有返回译文", "The LLM returned no translation", "LLM から訳文が返されませんでした").into());
@@ -583,15 +585,25 @@ impl Controller {
         replaced.map(|_| new)
     }
 
-    /// 词库纠正：找出识别结果里可疑的地方，让 LLM 逐处结合上下文判断，只改它判定为识别错误的（见 vocab.rs）。
-    /// 没有可疑的地方时不调用 LLM；没配置 LLM、调用失败时原样返回
-    fn fix_vocab(&self, text: String, cfg: &Config) -> String {
+    /// 词库：识别结果里可能说到的词条（见 vocab.rs），交给后面的 LLM 步骤。没开词库、没配置 LLM 时为空
+    fn find_terms(&self, text: &str, cfg: &Config) -> vocab::Found {
         if !cfg.vocab_enabled || !cfg.llm_ready() {
-            return text;
+            return vocab::Found::default();
         }
-        let suspects = vocab::suspects(&text);
+        let found = vocab::find(text);
+        if !found.is_empty() {
+            let spots: Vec<String> = found.suspects.iter().map(|s| format!("{}{}", s.found, if s.strong { "!" } else { "" })).collect();
+            log::info!("Vocabulary: may mention {}; spots: {}", found.terms.join(", "), spots.join(", "));
+        }
+        found
+    }
+
+    /// 不走 LLM 润色 / 插入时的词库纠正：只把读音高度吻合的地方（见 vocab::Suspect::strong）交给 LLM 逐处判断，
+    /// 只改它判定为识别错误的。返回结果和 LLM 判断过的地方；没有这样的地方时不调用 LLM，原样返回
+    fn check_strong(&self, text: String, found: &vocab::Found, cfg: &Config) -> (String, Vec<vocab::Suspect>) {
+        let suspects = found.strong();
         if suspects.is_empty() {
-            return text;
+            return (text, Vec::new());
         }
         overlay::set(Mode::Polishing);
         let started = Instant::now();
@@ -606,12 +618,12 @@ impl Controller {
                     })
                     .collect();
                 log::info!("Vocabulary: {} spot(s) checked in {:?}: {}", suspects.len(), started.elapsed(), verdicts.join("; "));
-                vocab::apply(&text, &suspects, &choices)
+                (vocab::apply(&text, &suspects, &choices), suspects)
             }
             Err(e) => {
                 log::warn!("Vocabulary check skipped: {e}");
                 self.notify_llm_failed(&e);
-                text
+                (text, Vec::new())
             }
         }
     }
@@ -656,72 +668,76 @@ impl Controller {
         Some(ctx)
     }
 
-    /// 光标在已有文字中间：让 LLM 根据前后文生成要插入的文字。
+    /// 光标在已有文字中间：让 LLM 根据前后文生成要插入的文字（found 为可能说到的词条，见 vocab.rs）。
     /// 输出仍是在光标处粘贴，前后原文不会被改动；短语音（short 为原因，见 too_short）或调用失败时直接插入转写结果，
-    /// 连续短语音（earlier 非空）除外
+    /// 连续短语音（earlier 非空）除外。返回要插入的文字，以及 LLM 判断过的可疑地方
     #[allow(clippy::too_many_arguments)]
     fn insert_in_context(
         &self,
         text: String,
         short: Option<&str>,
         earlier: &[String],
+        found: &vocab::Found,
         shot: Option<&screen::Shot>,
         ctx: &focus::CaretContext,
         cfg: &Config,
-    ) -> String {
+    ) -> (String, Vec<vocab::Suspect>) {
         if let Some(why) = short {
             if earlier.is_empty() {
                 log::info!("Context insertion skipped ({why})");
+                let (text, judged) = self.check_strong(text, found, cfg);
                 // 不走 LLM 插入，西文单词之间的空格按前后文补上
-                return llm::fit_spacing(text.trim(), &ctx.before, &ctx.after);
+                return (llm::fit_spacing(text.trim(), &ctx.before, &ctx.after), judged);
             }
             log::info!("Repeated short dictation ({why}): inserting with the LLM, {} earlier attempt(s)", earlier.len());
         }
         overlay::set(Mode::Polishing);
-        match llm::insert_text(&text, &ctx.before, &ctx.after, earlier, shot, cfg) {
+        match llm::insert_text(&text, &ctx.before, &ctx.after, earlier, &found.terms, shot, cfg) {
             Ok(fragment) => {
                 log::info!("Insert in context: {fragment}");
-                fragment
+                (fragment, found.suspects.clone())
             }
             Err(e) => {
                 log::warn!("Context insertion skipped: {e}");
                 self.notify_llm_failed(&e);
-                text
+                (text, Vec::new())
             }
         }
     }
 
     /// LLM 润色（如果启用且已配置 API）；短语音（short 为原因，见 too_short）不值得润色。
-    /// 连续短语音（earlier 非空）照样润色，并附上之前几次的识别结果
+    /// 连续短语音（earlier 非空）照样润色，并附上之前几次的识别结果。found 为可能说到的词条（见 vocab.rs）：
+    /// 润色时附进提示词，不润色时只单独检查读音高度吻合的地方。返回结果，以及 LLM 判断过的可疑地方
     fn maybe_polish(
         &self,
         text: String,
         short: Option<&str>,
         earlier: &[String],
+        found: &vocab::Found,
         shot: Option<&screen::Shot>,
         cfg: &Config,
-    ) -> String {
+    ) -> (String, Vec<vocab::Suspect>) {
         if !cfg.polish || !cfg.llm_ready() {
-            return text;
+            return self.check_strong(text, found, cfg);
         }
         if let Some(why) = short {
             if earlier.is_empty() {
                 log::info!("Polish skipped ({why})");
-                return text;
+                return self.check_strong(text, found, cfg);
             }
             log::info!("Repeated short dictation ({why}): polishing, {} earlier attempt(s)", earlier.len());
         }
         overlay::set(Mode::Polishing);
-        match llm::polish_text(&text, earlier, shot, cfg) {
+        match llm::polish_text(&text, earlier, &found.terms, shot, cfg) {
             Ok(p) if !p.is_empty() && p != text => {
                 log::info!("Polished: {p}");
-                p
+                (p, found.suspects.clone())
             }
-            Ok(_) => text,
+            Ok(_) => (text, found.suspects.clone()),
             Err(e) => {
                 log::warn!("Polish skipped: {e}");
                 self.notify_llm_failed(&e);
-                text
+                (text, Vec::new())
             }
         }
     }
@@ -808,10 +824,10 @@ impl Controller {
                 return Ok(());
             }
             log::info!("Revision instruction: {instruction}");
-            let instruction = self.fix_vocab(instruction, &cfg);
+            let found = self.find_terms(&instruction, &cfg);
             overlay::set(Mode::Polishing);
             let shot = shot.and_then(screen::Pending::take);
-            let revised = llm::revise_text(&selected, &instruction, shot.as_ref(), &cfg)?;
+            let revised = llm::revise_text(&selected, &instruction, &found.terms, shot.as_ref(), &cfg)?;
             if canceled() {
                 return Ok(());
             }
@@ -827,7 +843,7 @@ impl Controller {
                 log::info!("Revised: {revised}");
                 self.notify(tr("已修改", "Text updated", "テキストを修正しました"));
                 if pasted && cfg.learn_from_edits {
-                    learn::watch(self.app.clone(), revised.clone(), cfg.clone());
+                    learn::watch(revised.clone(), cfg.clone());
                 }
             } else {
                 // 选区不可编辑（如网页正文），把修改结果放进卡片，由用户决定复制到哪

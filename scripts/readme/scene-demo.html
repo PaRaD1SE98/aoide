@@ -71,20 +71,6 @@
     /* 记住你的词：手动改对的词、下次自动认对的词 */
     .fixed { border-radius: 3px; }
     .hit { border-radius: 2px; }
-    /* 词条入库提示：屏幕右下角（任务栏上方）的小条，样子同 ui/learned.html（悬停才出现的关闭按钮也占着位置） */
-    .toast { position: absolute; right: 12px; bottom: 60px; width: 288px; display: flex; flex-direction: column; background: rgba(24,24,27,.92); color: #fff; border: 1px solid rgba(255,255,255,.16); border-radius: 10px; box-shadow: 0 2px 6px rgba(0,0,0,.4); overflow: hidden; }
-    .toast .row { display: flex; align-items: center; gap: 10px; padding: 10px 10px 10px 12px; }
-    .toast .ico { flex: none; align-self: flex-start; margin-top: 2px; color: #60cdff; font: 16px/1 "Segoe Fluent Icons", "Segoe MDL2 Assets"; }
-    .toast .main { flex: 1; min-width: 0; }
-    .toast .title { color: rgba(255,255,255,.62); font-size: 11px; line-height: 16px; }
-    .toast .item { display: flex; align-items: baseline; gap: 6px; font-size: 13px; line-height: 20px; white-space: nowrap; }
-    .toast .from { color: rgba(255,255,255,.62); text-decoration: line-through; }
-    .toast .arrow { color: rgba(255,255,255,.62); font: 9px "Segoe Fluent Icons", "Segoe MDL2 Assets"; }
-    .toast .to { font-weight: 600; }
-    .toast .undo { flex: none; height: 26px; padding: 0 10px; line-height: 26px; color: #60cdff; font-size: 12px; }
-    .toast .spacer { flex: none; width: 26px; }
-    .toast .countdown { height: 2px; background: rgba(255,255,255,.16); }
-    .toast .bar { height: 100%; background: #60cdff; transform-origin: left; }
   </style>
 </head>
 <body>
@@ -109,14 +95,6 @@
     <div class="row"><span id="into2"></span><span class="box" id="target2"></span></div>
     <div class="tr" id="tr"></div>
     <div class="foot"><span class="btn" id="copy"></span><span class="btn accent" id="retr"></span></div>
-  </div>
-  <div class="toast" id="toast">
-    <div class="row">
-      <span class="ico">&#xE82D;</span>
-      <div class="main"><div class="title" id="ltitle"></div><div class="item"><span class="from" id="lfrom"></span><span class="arrow">&#xE72A;</span><span class="to" id="lto"></span></div></div>
-      <span class="undo" id="lundo"></span><span class="spacer"></span>
-    </div>
-    <div class="countdown"><div class="bar" id="lbar"></div></div>
   </div>
   <img class="capsule" id="capsule" alt="">
   <div class="taskbar"><span>&#xE8FC;</span><span class="on">&#xE8BD;</span><span>&#xE8B7;</span><span>&#xE774;</span></div>
@@ -152,7 +130,6 @@
       fixHint: "直接在输入框里改对",
       said5: "然后林汐说她会提前十分钟到",
       out5: ["另外，", "林汐", "说她会提前 10 分钟到。"],
-      ltitle: "已加入词库", lundo: "撤销",
     }, en: {
       app: "Team chat",
       s1t: "① Dictate", s1d: "polished by an LLM", s2t: "② Voice edit", s2d: "say how to change it",
@@ -178,7 +155,6 @@
       fixHint: "Fix it right in the text box",
       said5: "oh and Siobhan says she'll be there ten minutes early",
       out5: ["Also, ", "Siobhan", " says she'll be there 10 minutes early."],
-      ltitle: "Added to vocabulary", lundo: "Undo",
     }, ja: {
       app: "チームチャット",
       s1t: "① 音声入力", s1d: "LLM が自動で整形", s2t: "② 音声で修正", s2d: "直し方を話す",
@@ -204,9 +180,8 @@
       fixHint: "入力欄でそのまま直す",
       said5: "あと詩織さん、10分早く来るって",
       out5: ["あと、", "詩織", "さんは 10 分早く来るそうです。"],
-      ltitle: "辞書に追加しました", lundo: "元に戻す",
     } }[lang];
-    for (const id of ["app", "s1t", "s1d", "s2t", "s2d", "s3t", "s3d", "s4t", "s4d", "ttitle", "olabel", "copy", "retr", "heard3", "ltitle", "lundo"]) {
+    for (const id of ["app", "s1t", "s1d", "s2t", "s2d", "s3t", "s3d", "s4t", "s4d", "ttitle", "olabel", "copy", "retr", "heard3"]) {
       const el = document.getElementById(id === "heard3" ? "heard" : id);
       el.textContent = L[id];
     }
@@ -218,15 +193,13 @@
     const [pre4, wrong4, right4, post4] = L.out4;
     const fixed4 = pre4 + right4 + post4;
     const out5 = L.out5.join("");
-    document.getElementById("lfrom").textContent = wrong4;
-    document.getElementById("lto").textContent = right4;
 
     // === 时间轴（毫秒）===
     const T = {
       rec1: 700, stop1: 4600, pol1: 5500, out1: 7000, send1: 8200, q2: 8900,
       type2: 9500, typed2: 10700, sel2: 11000, rev2: 11700, stop2: 14500, pol2: 15300, out2: 16700, send2: 17900,
       q3: 18600, rec3: 19300, stop3: 23300, pol3: 24100, out3: 25500, card3: 26700, send3: 29500,
-      q4: 30500, rec4: 31200, stop4: 35000, pol4: 35800, out4: 37000, fix4: 38200, fixed4: 38800, send4: 39900, toast4: 40600,
+      q4: 30500, rec4: 31200, stop4: 35000, pol4: 35800, out4: 37000, fix4: 38200, fixed4: 38800, send4: 39900,
       rec5: 41800, stop5: 44400, pol5: 45000, out5: 46000, send5: 47800,
       end: 49200,
     };
@@ -366,10 +339,6 @@
       // 语音翻译：录音时悬浮条上方显示目标语言；译文输入后弹出核对小窗，发送消息时关掉
       $("strip").style.opacity = t >= T.rec3 && t < T.stop3 ? Math.min(ramp(t, T.rec3, 120), fadeOut(1 - ramp(t, T.stop3 - 120, 120))) : 0;
       $("tcard").style.opacity = t >= T.card3 && t < T.send3 ? Math.min(ramp(t, T.card3, 150), fadeOut(1 - ramp(t, T.send3 - 150, 150))) : 0;
-
-      // 记住你的词：改对后发送，右下角弹出入库提示；底部倒计时条按程序里的 8 秒缩短
-      $("toast").style.opacity = t >= T.toast4 ? Math.min(ramp(t, T.toast4, 150), fadeOut(1 - ramp(t, T.end - 200, 150))) : 0;
-      $("lbar").style.transform = `scaleX(${1 - clamp((t - T.toast4) / 8000)})`;
 
       // 悬浮条：用程序自身绘制的逐帧图片；出现/消失时淡入淡出约 100 ms
       const cap = $("capsule");

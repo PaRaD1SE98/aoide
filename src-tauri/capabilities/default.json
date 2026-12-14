@@ -1,11 +1,10 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Permissions for the main window, the result card, the learned-word card, the notice popup and the translation popup",
+  "description": "Permissions for the main window, the result card, the notice popup and the translation popup",
   "windows": [
     "settings",
     "result",
-    "learned",
     "notice",
     "translate"
   ],

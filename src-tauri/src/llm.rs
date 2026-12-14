@@ -140,13 +140,31 @@ fn with_earlier(prompt: String, earlier: &[String]) -> String {
     format!("{prompt}\n\n{}", EARLIER_PROMPT.replace("{earlier}", &lines.join("\n")))
 }
 
-/// 词库检查提示词（见 check_spots）：{text} 为标出了可疑位置的识别结果，{spots} 为各处的候选词。
-/// 让模型逐处给出结论，而不是把词库附在润色的提示词里：后一种做法下模型会把词条当成替换表，
-/// 见到「AI」就换成词条里的「agent」，说明写得再清楚也没用。
-/// 提示词里的例子不要用评测集（vocab_eval.rs）里的词，改了之后要跑评测
-const CHECK_PROMPT: &str = r#"Below is a speech recognition transcript. Some spots are marked like [[1: word]]. The recognizer may have written the wrong word there: for each spot, the list under the transcript gives the word this user turned out to mean on an earlier occasion when the recognizer wrote something like it.
+/// 词库（见 vocab.rs）：这次识别结果里可能说到的词条，接在润色、插入、翻译、修订的任务提示词后面。
+/// 只给正确写法，不给「误识别写法 → 词条」的对应关系：给了对应关系，模型会把它当成替换表，
+/// 见到「AI」就换成「agent」，说明写得再清楚也没用。每次只带读音对得上的几个（最多 vocab::MAX_PROMPT_TERMS 个）。
+/// 改了之后要跑 vocab_eval.rs；例子不要用评测集里的词
+const GLOSSARY_PROMPT: &str = r#"TERMS: The names and terms below are from this user's own glossary. Something in the transcript sounds a little like each of them, but usually the transcript is already right and none of them is needed. Speech recognition does often garble such words, writing them as ordinary words or phonetic spellings that sound alike ("get hub" for "GitHub", "派森" for "Python"). Where the transcript has something that sounds like one of them and the sentence is about that thing, write the term exactly as listed. Where the speaker plainly said an ordinary word that only happens to sound similar, keep the ordinary word: this is a list of words the user sometimes says, not a list of replacements. Use a term only when the rest of the sentence points to it, never change other words to make a term fit, and when in doubt keep what was transcribed.
 
-That earlier occasion proves nothing about this one. Most marked words are simply what the user said. For each spot, read its sentence and decide:
+<terms>
+{terms}
+</terms>"#;
+
+/// 有可能说到的词条时，接在任务提示词后面（见 GLOSSARY_PROMPT）
+fn with_terms(prompt: String, terms: &[String]) -> String {
+    let lines: Vec<String> = terms.iter().map(|t| t.replace(['\r', '\n'], " ")).filter(|t| !t.trim().is_empty()).collect();
+    if lines.is_empty() {
+        return prompt;
+    }
+    format!("{prompt}\n\n{}", GLOSSARY_PROMPT.replace("{terms}", &lines.join("\n")))
+}
+
+/// 词库检查提示词（见 check_spots）：短语音不走 LLM 润色时，读音高度吻合的地方单独交给 LLM 逐处判断。
+/// {text} 为标出了可疑位置的识别结果，{spots} 为各处的候选词。
+/// 提示词里的例子不要用评测集（vocab_eval.rs）里的词，改了之后要跑评测
+const CHECK_PROMPT: &str = r#"Below is a speech recognition transcript. Some spots are marked like [[1: word]]. The recognizer may have written the wrong word there: for each spot, the list under the transcript gives a name or term from this user's glossary that sounds like it.
+
+Sounding alike proves nothing by itself. Most marked words are simply what the user said. For each spot, read its sentence and decide:
 - keep: the marked word is a real word and the sentence makes sense with it, used the way people normally use that word. A candidate that would also fit is not a reason to change: when both make sense, keep. The marked text can be part of a longer word or phrase ("全线" in "全线上涨", "Java" in "JavaScript"): judge that whole word, and keep it when it is a normal one.
 - the candidate: the marked text is not a real word or name (a garbled spelling, or a transliteration of the candidate, like "get hub" for "GitHub" or "派森" for "Python"), or it is a real word that makes no sense in this sentence while the candidate is exactly what belongs there ("the bug is in the off module" means auth; "我没有这个文件的全线" means 权限).
 
@@ -166,20 +184,17 @@ For example:
 Spots:
 {spots}"#;
 
-/// 从用户的修改中学词条（见 learn.rs）：{task} 为 REVIEW_TASK（本地比对找到的候选交给 LLM 把关）
-/// 或 EXTRACT_TASK（整段修改交给 LLM 找）。LLM 逐处标注是识别错误（error）还是用户改了内容（edit），
-/// 只有 error 的会学；词条整理成完整、干净的词。
+/// 从用户的修改中学词条（见 learn.rs）：LLM 逐处标注是改对了专有名词（term）、改对了常用词（word），
+/// 还是用户改了内容（edit），只有 term 的会学；词条整理成完整、干净的词。
 /// 只让它输出「该学的」时，它倾向于把每处替换都报出来，逐处标注后误学少得多（见 learn_eval.rs）
-const LEARN_PROMPT: &str = r#"Below is a speech recognition result and the version the user edited by hand.
-{task}
-
-Label each change "error" or "edit":
-- "error": the user fixed a speech recognition error. The recognizer heard the word right but wrote the wrong word for that sound: a homophone or near-homophone, or a name or term written the way it sounds. Examples: "思维到图" for "思维导图", "静止曲线" for "净值曲线", "全线" for "权限", "tori" for "Tauri", "get hub" for "GitHub", "奥伊德" for "Aoide", "克劳德" for "Claude".
+const LEARN_PROMPT: &str = r#"Below is a speech recognition result and the version the user edited by hand. Find every place where the user replaced words, and label each one "term", "word" or "edit":
+- "term": the user fixed a speech recognition error, and the fixed word is a name or a specialised term: a person, place, organisation, product, brand, app, library, file format, programming or command-line identifier, or the jargon of a particular field (finance, law, medicine, engineering and so on). A general speech recognizer often gets these wrong because it does not know them. Examples: "tori" for "Tauri", "get hub" for "GitHub", "奥伊德" for "Aoide", "克劳德" for "Claude", "静止曲线" for "净值曲线", "李思思" for "李丝丝".
+- "word": the user fixed a speech recognition error, but the fixed word is an everyday word that anyone might use: a homophone or near-homophone such as "全线" for "权限", "思维到图" for "思维导图", "在" for "再", "there" for "their". These are worked out from the context each time and are not worth remembering.
 - "edit": the user changed what they wanted to say. Read both sides aloud: if they do not sound alike, it is an edit, even when the new wording is better. A different time, place, person, number or fact ("下午" to "晚上", "北京" to "上海", "小王" to "小李"), a synonym or better word ("尽快" to "马上", "觉得" to "认为", "good" to "great", "Can" to "Could"), and adding, removing or reordering words are all edits. So are changes that only touch punctuation, letter case or how a number is written.
 
-For an "error", write the whole word, name or term that was misheard, and nothing more: leave out neighbouring words, particles, and grammatical endings such as a possessive "'s". For example, "在静止曲线" changed to "在净值曲线" is "静止曲线 => 净值曲线" (or "静止 => 净值"), not "在静止曲线 => 在净值曲线"; "Transancellous" changed to "Chancellor's" is "Transancellous => Chancellor". Copy the original side exactly from the recognition result and the edited side exactly from the edited version.
+For a "term", write only the name or term itself, and nothing more: leave out neighbouring words, particles, and grammatical endings such as a possessive "'s". For example, "在静止曲线" changed to "在净值曲线" is "静止曲线 => 净值曲线" (or "静止 => 净值"), not "在静止曲线 => 在净值曲线"; "Transancellous" changed to "Chancellor's" is "Transancellous => Chancellor". Copy the original side exactly from the recognition result and the edited side exactly from the edited version.
 
-Output one line per change as "original => edited | error" or "original => edited | edit", and nothing else. If the edited version is unrelated to the recognition result (for example the text box was cleared and shows a placeholder), output only "none".
+Output one line per change as "original => edited | term", "original => edited | word" or "original => edited | edit", and nothing else. If the edited version is unrelated to the recognition result (for example the text box was cleared and shows a placeholder), output only "none".
 
 <recognized>
 {old}
@@ -187,10 +202,6 @@ Output one line per change as "original => edited | error" or "original => edite
 <edited>
 {new}
 </edited>"#;
-
-const REVIEW_TASK: &str = "Comparing them found these changes:\n{candidates}Label each of them.";
-
-const EXTRACT_TASK: &str = "Find every place where the user changed the text, and label each one.";
 
 /// 模型的上下文窗口（prompt + 思考 + 答案的总 token 上限）
 const CONTEXT_TOKENS: usize = 8192;
@@ -411,12 +422,13 @@ fn style_system(cfg: &Config) -> &str {
 }
 
 /// 根据光标前后文，把口述内容整理成要插入光标处的文字；调用失败返回 Err，由调用方决定回退。
-/// earlier：连续短语音时之前几次的识别结果（见 EARLIER_PROMPT）
+/// earlier：连续短语音时之前几次的识别结果（见 EARLIER_PROMPT）；terms：可能说到的词条（见 GLOSSARY_PROMPT）
 pub fn insert_text(
     text: &str,
     before: &str,
     after: &str,
     earlier: &[String],
+    terms: &[String],
     screen: Option<&Shot>,
     cfg: &Config,
 ) -> Result<String, String> {
@@ -424,7 +436,7 @@ pub fn insert_text(
         .replace("{before}", before)
         .replace("{after}", after)
         .replace("{text}", text);
-    let prompt = with_earlier(prompt, earlier);
+    let prompt = with_terms(with_earlier(prompt, earlier), terms);
     let out = ask(cfg, Some(style_system(cfg)), &prompt, screen)?;
     let out = strip_context_echo(&out, before, after);
     if out.is_empty() {
@@ -504,38 +516,42 @@ pub fn fit_spacing(text: &str, before: &str, after: &str) -> String {
 }
 
 /// 润色转录文本；调用失败返回 Err，由调用方决定回退。earlier：连续短语音时之前几次的识别结果（见 EARLIER_PROMPT）；
-/// screen：屏幕上下文的截图（见 screen.rs）
-pub fn polish_text(text: &str, earlier: &[String], screen: Option<&Shot>, cfg: &Config) -> Result<String, String> {
+/// terms：可能说到的词条（见 GLOSSARY_PROMPT）；screen：屏幕上下文的截图（见 screen.rs）
+pub fn polish_text(text: &str, earlier: &[String], terms: &[String], screen: Option<&Shot>, cfg: &Config) -> Result<String, String> {
     if text.trim().is_empty() {
         return Ok(text.to_string());
     }
     let prompt = with_earlier(prompt_or_default(&cfg.polish_prompt, POLISH_PROMPT).replace("{text}", text), earlier);
+    let prompt = with_terms(prompt, terms);
     ask(cfg, Some(style_system(cfg)), &prompt, screen)
 }
 
-/// 把转写结果翻译成 language；调用失败返回 Err。screen：屏幕上下文的截图（见 screen.rs）
-pub fn translate_text(text: &str, language: &str, screen: Option<&Shot>, cfg: &Config) -> Result<String, String> {
+/// 把转写结果翻译成 language；调用失败返回 Err。terms：可能说到的词条（见 GLOSSARY_PROMPT）；
+/// screen：屏幕上下文的截图（见 screen.rs）
+pub fn translate_text(text: &str, language: &str, terms: &[String], screen: Option<&Shot>, cfg: &Config) -> Result<String, String> {
     if text.trim().is_empty() {
         return Ok(String::new());
     }
     let prompt = prompt_or_default(&cfg.translate_prompt, TRANSLATE_PROMPT)
         .replace("{language}", language.trim())
         .replace("{text}", text);
+    let prompt = with_terms(prompt, terms);
     ask(cfg, Some(style_system(cfg)), &prompt, screen)
 }
 
-/// 根据口述指令修改选中文本。screen：屏幕上下文的截图（见 screen.rs）
-pub fn revise_text(original: &str, instruction: &str, screen: Option<&Shot>, cfg: &Config) -> Result<String, String> {
+/// 根据口述指令修改选中文本。terms：指令里可能说到的词条（见 GLOSSARY_PROMPT）；screen：屏幕上下文的截图（见 screen.rs）
+pub fn revise_text(original: &str, instruction: &str, terms: &[String], screen: Option<&Shot>, cfg: &Config) -> Result<String, String> {
     if instruction.trim().is_empty() {
         return Ok(original.to_string());
     }
     let prompt = prompt_or_default(&cfg.revise_prompt, REVISE_PROMPT)
         .replace("{original}", original)
         .replace("{instruction}", instruction);
+    let prompt = with_terms(prompt, terms);
     ask(cfg, Some(style_system(cfg)), &prompt, screen)
 }
 
-/// 词库检查：suspects 是识别结果里可疑的地方（见 vocab::find_suspects），让 LLM 逐处结合上下文判断是不是识别错误。
+/// 词库检查：suspects 是识别结果里可疑的地方（见 vocab::find_in），让 LLM 逐处结合上下文判断是不是识别错误。
 /// 返回和 suspects 一一对应的结论：Some(正确写法) 为该改，None 为保留。没给结论、答非所问的都按保留
 pub fn check_spots(text: &str, suspects: &[Suspect], cfg: &Config) -> Result<Vec<Option<String>>, String> {
     let prompt = CHECK_PROMPT.replace("{text}", &mark_spots(text, suspects)).replace("{spots}", &list_spots(suspects));
@@ -589,22 +605,20 @@ fn parse_choices(answer: &str, suspects: &[Suspect]) -> Vec<Option<String>> {
     out
 }
 
-/// 让 LLM 从一次修改（old → new）里挑出该学的词条，返回「误识别 → 正确写法」。
-/// candidates 是本地比对找到的候选，由 LLM 把关；为 None 时整段修改交给 LLM 找。
+/// 让 LLM 从一次修改（old → new）里找出改对的专有名词、术语，返回「识别结果里的写法 → 词条」。
 /// 返回的词对还没核对过是否真的出现在修改里，由调用方检查
-pub fn review_corrections(old: &str, new: &str, candidates: Option<&[(String, String)]>, cfg: &Config) -> Result<Vec<(String, String)>, String> {
-    let task = match candidates {
-        Some(list) => {
-            let lines: String = list.iter().map(|(w, r)| format!("- {w} => {r}\n")).collect();
-            REVIEW_TASK.replace("{candidates}", &lines)
-        }
-        None => EXTRACT_TASK.to_string(),
-    };
-    let prompt = LEARN_PROMPT.replace("{task}", &task).replace("{old}", old).replace("{new}", new);
-    Ok(parse_entries(&ask(cfg, None, &prompt, None)?))
+pub fn find_terms(old: &str, new: &str, cfg: &Config) -> Result<Vec<(String, String)>, String> {
+    let prompt = LEARN_PROMPT.replace("{old}", old).replace("{new}", new);
+    let answer = ask(cfg, None, &prompt, None)?;
+    // 评测时设 EVAL_DEBUG=1 可以看到模型的回答
+    #[cfg(test)]
+    if std::env::var("EVAL_DEBUG").is_ok() {
+        println!("--- {old} => {new}\n{answer}");
+    }
+    Ok(parse_entries(&answer))
 }
 
-/// 解析「原文 => 改后 | error/edit」，每行一条，只取标为 error 的；容忍列表符号、编号、引号和其他箭头写法
+/// 解析「原文 => 改后 | term/word/edit」，每行一条，只取标为 term 的；容忍列表符号、编号、引号和其他箭头写法
 fn parse_entries(answer: &str) -> Vec<(String, String)> {
     let quotes: &[char] = &['"', '\'', '`', '“', '”', '‘', '’', '「', '」'];
     answer
@@ -617,7 +631,7 @@ fn parse_entries(answer: &str) -> Vec<(String, String)> {
                 _ => line,
             };
             let (pair, label) = line.rsplit_once('|')?;
-            if !label.trim().trim_matches(['"', '\'', '`', '*']).eq_ignore_ascii_case("error") {
+            if !label.trim().trim_matches(['"', '\'', '`', '*']).eq_ignore_ascii_case("term") {
                 return None;
             }
             let (wrong, right) = ["=>", "->", "→"].iter().find_map(|sep| pair.split_once(sep))?;
@@ -661,7 +675,7 @@ NOTE:"), "{p}");
         ];
         for (before, after, spoken) in cases {
             let start = std::time::Instant::now();
-            match insert_text(spoken, before, after, &[], None, &cfg) {
+            match insert_text(spoken, before, after, &[], &[], None, &cfg) {
                 Ok(insert) => println!("[{:?}] insert={insert:?}\n    result={:?}", start.elapsed(), format!("{before}{insert}{after}")),
                 Err(e) => println!("error: {e}"),
             }
@@ -681,7 +695,7 @@ NOTE:"), "{p}");
         ];
         for text in cases {
             let start = std::time::Instant::now();
-            match insert_text(text, before, "", &[], None, &cfg) {
+            match insert_text(text, before, "", &[], &[], None, &cfg) {
                 Ok(insert) => println!("[{:?}]\n{before}{insert}\n----------", start.elapsed()),
                 Err(e) => println!("error: {e}"),
             }
@@ -703,7 +717,7 @@ NOTE:"), "{p}");
         ];
         for text in cases {
             let start = std::time::Instant::now();
-            match polish_text(text, &[], None, &cfg) {
+            match polish_text(text, &[], &[], None, &cfg) {
                 Ok(out) => println!("[{:?}]\n{out}\n----------", start.elapsed()),
                 Err(e) => println!("error: {e}"),
             }
@@ -726,7 +740,7 @@ NOTE:"), "{p}");
         for (text, earlier) in cases {
             let earlier: Vec<String> = earlier.iter().map(|s| s.to_string()).collect();
             let start = std::time::Instant::now();
-            let out = polish_text(text, &earlier, None, &cfg);
+            let out = polish_text(text, &earlier, &[], None, &cfg);
             println!("[{:?}] {earlier:?} + {text:?}
     -> {out:?}", start.elapsed());
         }
@@ -743,7 +757,7 @@ NOTE:"), "{p}");
         for text in ["我们现在用的是套瑞二加上森斯沃伊斯", "惠斯珀我也试过，但是在CPU上太慢了", "润色用的是杰米尼，对了奥一德的安装包才十几兆"] {
             for screen in [None, Some(&shot)] {
                 let start = std::time::Instant::now();
-                let out = polish_text(text, &[], screen, &cfg);
+                let out = polish_text(text, &[], &[], screen, &cfg);
                 println!("[{:?}] screen={} {text:?}
     -> {out:?}", start.elapsed(), screen.is_some());
             }
@@ -765,31 +779,19 @@ NOTE:"), "{p}");
         ];
         for (text, language) in cases {
             let start = std::time::Instant::now();
-            match translate_text(text, language, None, &cfg) {
+            match translate_text(text, language, &[], None, &cfg) {
                 Ok(out) => println!("[{:?}] -> {language}\n{out}\n----------", start.elapsed()),
                 Err(e) => println!("error: {e}"),
             }
         }
     }
 
-    /// 手动运行（会用本机配置里的 LLM API）：判断修改是否在纠正识别错误（按词库纠正的评测见 vocab_eval.rs）
-    /// cargo test --lib vocab_with_real_llm -- --ignored --nocapture
     #[test]
-    #[ignore]
-    fn vocab_with_real_llm() {
-        let cfg = eval_config();
-        for (old, new) in [
-            ("这个应用是用 tori 写的", "这个应用是用 Tauri 写的"),
-            ("我们明天下午去公司开会", "我们明天晚上去公司开会"),
-            ("下周的会议改到周三", "下周的会面改到周三"),
-            ("我们来看一下在静止曲线上的表现", "我们来看一下在净值曲线上的表现"),
-            ("把静值图作为主要的展示", "把净值图作为主要的展示"),
-            ("the Transancellous office said no", "the Chancellor's office said no"),
-        ] {
-            let candidates: Vec<(String, String)> = crate::learn::extract_corrections(old, new).into_iter().map(|c| (c.wrong, c.right)).collect();
-            println!("review {candidates:?}: {:?}", review_corrections(old, new, Some(&candidates), &cfg));
-            println!("extract {old} => {new}: {:?}", review_corrections(old, new, None, &cfg));
-        }
+    fn appends_terms() {
+        assert_eq!(with_terms("TASK".into(), &[]), "TASK");
+        let p = with_terms("TASK".into(), &["Tauri".into(), "思维\n导图".into()]);
+        assert!(p.starts_with("TASK\n\nTERMS:"), "{p}");
+        assert!(p.ends_with("<terms>\nTauri\n思维 导图\n</terms>"), "{p}");
     }
 
     #[test]
@@ -797,7 +799,7 @@ NOTE:"), "{p}");
         let text = "用AI写，调 tori 的接口";
         let spot = |found: &str, options: &[&str]| {
             let start = text.find(found).unwrap();
-            Suspect { range: start..start + found.len(), found: found.into(), options: options.iter().map(|o| o.to_string()).collect() }
+            Suspect { range: start..start + found.len(), found: found.into(), options: options.iter().map(|o| o.to_string()).collect(), heard: true, strong: true }
         };
         let suspects = [spot("AI", &["agent"]), spot("tori", &["Tauri", "Tory"])];
         assert_eq!(mark_spots(text, &suspects), "用[[1: AI]]写，调 [[2: tori]] 的接口");
@@ -813,10 +815,10 @@ NOTE:"), "{p}");
 
     #[test]
     fn parses_learned_entries() {
-        assert_eq!(parse_entries("静止 => 净值 | error\n下午 => 晚上 | edit\ntori => Tauri | error"), [("静止".into(), "净值".into()), ("tori".into(), "Tauri".into())]);
-        assert_eq!(parse_entries("1. \"静止\" -> \"净值\" | Error\n- 「奥伊德」→「Aoide」 | `error`"), [("静止".into(), "净值".into()), ("奥伊德".into(), "Aoide".into())]);
+        assert_eq!(parse_entries("静止 => 净值 | term\n下午 => 晚上 | edit\n全线 => 权限 | word\ntori => Tauri | term"), [("静止".into(), "净值".into()), ("tori".into(), "Tauri".into())]);
+        assert_eq!(parse_entries("1. \"静止\" -> \"净值\" | Term\n- 「奥伊德」→「Aoide」 | `term`"), [("静止".into(), "净值".into()), ("奥伊德".into(), "Aoide".into())]);
         // 没有标注的、标注不认识的都不学
-        assert!(parse_entries("静止 => 净值\n会议 => 会面 | maybe").is_empty());
+        assert!(parse_entries("静止 => 净值\n会议 => 会面 | maybe\n静止 => 净值 | error").is_empty());
         assert!(parse_entries("none").is_empty());
         assert!(parse_entries("No corrections.").is_empty());
     }
