@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Questions and help
+    url: https://github.com/PaRaD1SE98/aoide/discussions/categories/q-a
+    about: Ask how to set something up, or how something works
+  - name: Report a security problem
+    url: https://github.com/PaRaD1SE98/aoide/security/advisories/new
+    about: Please report security problems privately, not as an issue

@@ -1,0 +1,26 @@
+name: Feature request
+description: Suggest something Aoide could do, or do better
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the idea! You can write in English, 中文 or 日本語.
+        Not sure yet, or want to talk it through first? Start a thread in [Discussions](https://github.com/PaRaD1SE98/aoide/discussions/categories/ideas) instead.
+  - type: textarea
+    id: problem
+    attributes:
+      label: What are you trying to do?
+      description: The situation and what gets in your way. A concrete example helps most.
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: What would help
+      description: How you imagine it working.
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Anything else
+      description: Workarounds you use now, other apps that do this well, screenshots.
