@@ -74,17 +74,13 @@ pub struct Config {
     pub insert_min_seconds: u32,
     /// 转写结果短于此字符数（去空格）时不走 LLM 插入，直接粘贴
     pub insert_min_chars: usize,
-    /// 用词库纠正识别结果：可疑的地方交给 LLM 逐处结合上下文判断，只改它判定为识别错误的（需要配置 LLM）
+    /// 用词库帮助识别：识别结果里可能说到的词条附进 LLM 的提示词，由 LLM 结合上下文判断（需要配置 LLM，见 vocab.rs）；
+    /// whisper 模型和语音识别 API 还会把词条放进初始提示
     pub vocab_enabled: bool,
-    /// 用户手动修改识别结果时，自动把纠正的词存入词库
+    /// 用户手动改正识别结果时，把改对的专有名词、术语静默存入词库（需要配置 LLM，见 learn.rs）
     pub learn_from_edits: bool,
-    /// 怎样判断一处修改该不该学（见 learn.rs）："mechanical" 只用本地比对；"hybrid" 本地比对找出候选，
-    /// LLM 把关并整理词条；"llm" 整段修改交给 LLM 判断。后两种没配置 LLM 时按 "mechanical"
-    pub learn_mode: String,
-    /// 学到词条后："accept" 直接入库，提示里可撤销；"reject" 先不入库，用户在提示里点「添加」才加入
-    pub learn_default: String,
-    /// 词库文件的大小上限（KB）：超出时删掉最久没用到的自动学习词条（见 vocab.rs）
-    pub vocab_max_kb: u32,
+    /// 自动学到的词条数上限：超出时删掉分数最低的（用得少、很久没用到的），手动添加的不删（见 vocab.rs）
+    pub vocab_max_terms: u32,
     /// 定期检查新版本（发现后通知，由用户一键更新）
     pub auto_check_updates: bool,
     /// 自定义输出风格提示词（润色、插入、修订、翻译共用的排版和措辞规则）；留空使用内置提示词
@@ -152,9 +148,7 @@ impl Default for Config {
             insert_min_chars: 12,
             vocab_enabled: true,
             learn_from_edits: true,
-            learn_mode: "hybrid".into(),
-            learn_default: "accept".into(),
-            vocab_max_kb: 10240,
+            vocab_max_terms: 300,
             auto_check_updates: true,
             style_prompt: String::new(),
             polish_prompt: String::new(),

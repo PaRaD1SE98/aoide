@@ -1,4 +1,4 @@
-//! 屏幕底部的小窗（结果卡片、词条入库提示）：定位、不抢焦点地显示、关闭时把焦点还回去（macOS）
+//! 屏幕底部的小窗（结果卡片、提示）：定位、不抢焦点地显示、关闭时把焦点还回去（macOS）
 
 use dispatch2::DispatchQueue;
 use objc2::runtime::AnyObject;
@@ -16,18 +16,6 @@ pub fn show(window: &WebviewWindow, width: f64, height: f64, bottom_gap: f64) {
         let x = visible.origin.x + (visible.size.width - width) / 2.0;
         // Tauri 的窗口坐标以主屏左上角为原点、y 轴向下
         let top = primary_height - (visible.origin.y + bottom_gap + height);
-        let _ = window.set_size(LogicalSize::new(width, height));
-        let _ = window.set_position(LogicalPosition::new(x.round(), top.round()));
-    }
-    present(window);
-}
-
-/// 放到输入焦点所在屏幕的右下角，离边缘 gap（逻辑尺寸），显示但不抢焦点：不挡住屏幕中间的输入框
-pub fn show_corner(window: &WebviewWindow, width: f64, height: f64, gap: f64) {
-    if let Some((screen, primary_height)) = super::focus_screen() {
-        let visible = screen.visible;
-        let x = visible.origin.x + visible.size.width - width - gap;
-        let top = primary_height - (visible.origin.y + gap + height);
         let _ = window.set_size(LogicalSize::new(width, height));
         let _ = window.set_position(LogicalPosition::new(x.round(), top.round()));
     }

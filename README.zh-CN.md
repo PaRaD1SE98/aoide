@@ -58,10 +58,7 @@ Aoide 是一款 Windows 和 macOS 平台的语音输入应用，是 Typeless、W
   ![没有可输入的地方时弹出的结果卡片](docs/images/zh/result.png)
 
 - **按上下文插入**：光标在已有文字中间时，LLM 会参考光标前后的文字，只生成应该插入光标处的内容，并与前后文的语言、标点自然衔接。已有文字绝不会被改动（结果是在光标处粘贴的）。很短的口述直接插入转写结果、保证速度，较长的才交给 LLM（阈值可调）。需要配置 LLM API；密码框的内容绝不会被读取。
-- **记住你的词**：人名、产品名、行业术语总被识别错，只需改正一次。识别结果输入后，直接在输入框里把错的词改对，Aoide 会比对你的修改和它输入的内容，确认两者读音相近（不会把你换了说法误当成识别错误），把这组纠正加入词库，并弹出带 **撤销** 按钮的提示。之后再遇到时不会见到就换：你纠正过的词往往本身也是你会说的词（比如把「AI」改成过「agent」），所以由 LLM 逐处结合上下文判断，确实识别错了才改。这一步需要配置 LLM。也可以在 **设置 → 词库** 里手动添加。
-
-  ![把识别错的人名改对后，屏幕右下角弹出的入库提示，带撤销按钮](docs/images/zh/learned.png)
-
+- **记住你的词**：人名、产品名、专业术语总被识别错，只需改正一次。识别结果输入后，直接在输入框里把错的词改对，LLM 会看你改了什么：纠正的是识别错误、且改对的是人名或专业术语时，就静默加入词库，不用你确认。改对的常用词（同音字、换了说法）不会加入：这类词每次结合上下文就能判断，记下来反而会在你真说这个词时把它改错。之后再说话时，Aoide 只挑出词库里和你说的内容读音对得上的几个词交给 LLM，由它结合句子决定用不用，所以不管词库多大，提示词都不会变长；用 Whisper 模型或语音识别 API 时，最常用的词还会放进识别的提示词。不再用到的自动学习词条会逐渐淡出、被删掉。这一步需要配置 LLM。可以在 **设置 → 词库** 里查看、添加和删除词条。
 - **LLM 润色**：去掉语气词（嗯、啊、那个……），把断句连成完整句子，再把内容整理好：说了几个要点，就整理成「一句引子 + 编号列表」；较长的说明分成段落；一句话的短消息保持一句话。不会添加你没说的内容。排版和措辞规则统一放在「输出风格」提示词里，由润色、插入、修订、翻译共用，可在 **设置 → 提示词** 修改。
 - **自动更新**：每天检查一次新版本，通过屏幕底部的提示小窗和托盘菜单提醒你，一键即可更新：自动下载带签名的安装包、校验后安装，装完自动重启。正在语音输入时不会更新。可以在 **设置 → 关于** 里手动检查，也可以关掉每日检查。
 - **两种识别引擎**：SenseVoice（默认）在任何 CPU 上都很快，中文识别准确，几乎不会产生幻觉；Whisper 模型通过 Vulkan 在 GPU 上运行（支持 NVIDIA、AMD、Intel 显卡，无需安装 CUDA），没有可用 GPU 时自动退回 CPU。Apple 芯片的 Mac 上通过 Metal 在 GPU 上运行。
@@ -167,16 +164,14 @@ Aoide 使用 OpenAI 的语音识别格式（`POST {API 地址}/audio/transcripti
 | `screen_context` | `false` | 开始录音时截取当前窗口，作为输入框附近的上下文，连同识别结果一起发给 LLM。截图会发给你配置的 LLM 服务；模型不支持图片时自动不带截图 |
 | `insert_smart` | `true` | 光标前后有文字时按上下文插入 |
 | `insert_min_seconds` / `insert_min_chars` | `10` / `12` | 录音 / 转写结果短于此值时直接插入，不调用 LLM |
-| `vocab_enabled` | `true` | 用词库纠正识别结果：可能是误识别的词由 LLM 逐处结合上下文判断，确实识别错了才改。需要配置 LLM |
-| `learn_from_edits` | `true` | 识别结果输入后你手动改正的词，自动加入词库 |
-| `learn_mode` | `"hybrid"` | 怎样判断该学哪些：`"mechanical"` 只用本地比对；`"hybrid"` 本地比对后由 LLM 把关，并把词条整理成完整的词；`"llm"` 整段修改交给 LLM 判断。后两种没配置 LLM 时按 `"mechanical"` |
-| `learn_default` | `"accept"` | `"accept"` 学到后直接入库，提示里可撤销；`"reject"` 先询问，点「添加」才入库 |
-| `vocab_max_kb` | `10240` | 词库文件的大小上限（KB）；超出时删除最久没用到的自动学习词条，手动添加的不会删 |
+| `vocab_enabled` | `true` | 用词库帮助识别：识别结果里读音对得上的词条交给 LLM，由它结合上下文决定改不改；用 Whisper 模型或语音识别 API 时，词条还会放进识别的提示词。需要配置 LLM |
+| `learn_from_edits` | `true` | 你手动改正识别结果时，把改对的人名、专业术语加入词库（常用词不会加入）。需要配置 LLM |
+| `vocab_max_terms` | `300` | 自动学到的词条数上限；超出时删掉最少用到、最久没用到的，手动添加的不会删 |
 | `auto_check_updates` | `true` | 每天检查一次新版本并通知你；是否更新始终由你决定 |
 | `style_prompt` | *（空）* | 自定义输出风格：润色、插入、修订、翻译共用的排版（分点、分段）和措辞规则，留空使用内置；下面各任务的提示词只写各自的任务 |
 | `polish_prompt` / `revise_prompt` / `insert_prompt` / `translate_prompt` | *（空）* | 自定义润色提示词（含 `{text}`）、修订提示词（含 `{original}`、`{instruction}`）、插入提示词（含 `{before}`、`{after}`、`{text}`）和翻译提示词（含 `{language}`、`{text}`），留空使用内置提示词，可在设置页编辑 |
 
-词库保存在 `%APPDATA%\Aoide\vocabulary.json`。日志文件为 `%APPDATA%\Aoide\logs\app.log`（超过 1 MB 自动轮转）。macOS 上分别是 `~/Library/Application Support/Aoide/vocabulary.json` 和 `~/Library/Application Support/Aoide/logs/app.log`。日志包含你的转录内容，只保存在本机。
+词库保存在 `%APPDATA%\Aoide\terms.json`。日志文件为 `%APPDATA%\Aoide\logs\app.log`（超过 1 MB 自动轮转）。macOS 上分别是 `~/Library/Application Support/Aoide/terms.json` 和 `~/Library/Application Support/Aoide/logs/app.log`。日志包含你的转录内容，只保存在本机。
 
 ## 从源码构建
 

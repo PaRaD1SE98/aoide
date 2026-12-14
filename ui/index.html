@@ -295,13 +295,13 @@
 
     <section class="pane" id="pane-vocab" hidden>
       <h1 class="pane-title" data-i18n="sec.vocab">词库</h1>
-      <p class="pane-desc muted" data-i18n="vocab.desc">人名、产品名、行业术语总被识别错？在输入框里直接改正，Aoide 会记住；也可以在这里手动添加</p>
+      <p class="pane-desc muted" data-i18n="vocab.desc">人名、产品名、专业术语总被识别错？在输入框里直接改正，Aoide 会记住；也可以在这里手动添加</p>
       <div class="group">
         <div class="card">
           <span class="ico">&#xE8FB;</span>
           <div class="text">
-            <div class="title" data-i18n="vocabEnabled.title">用词库纠正识别结果</div>
-            <div class="desc" data-i18n="vocabEnabled.desc">需要配置 LLM：识别结果里可能是误识别的词，由 LLM 逐处结合上下文判断，确实识别错了才改成词库里的写法</div>
+            <div class="title" data-i18n="vocabEnabled.title">用词库帮助识别</div>
+            <div class="desc" data-i18n="vocabEnabled.desc">需要配置 LLM：识别结果里读音对得上的词条会交给 LLM，由它结合上下文决定改不改；用 Whisper 模型或语音识别 API 时，词条还会放进识别的提示词</div>
           </div>
           <div class="control">
             <label class="toggle"><input type="checkbox" data-key="vocab_enabled"><span></span></label>
@@ -311,47 +311,20 @@
           <span class="ico">&#xE70F;</span>
           <div class="text">
             <div class="title" data-i18n="learn.title">从我的修改中学习</div>
-            <div class="desc" data-i18n="learn.desc">识别结果输入后，找出你手动改正的词，按下面的方式加入词库</div>
+            <div class="desc" data-i18n="learn.desc">需要配置 LLM：你手动改正识别结果时，改对的人名、产品名、专业术语会自动加入词库；改对的常用词不会加入</div>
           </div>
           <div class="control">
             <label class="toggle"><input type="checkbox" data-key="learn_from_edits"><span></span></label>
           </div>
         </div>
         <div class="card">
-          <span class="ico">&#xE99A;</span>
-          <div class="text">
-            <div class="title" data-i18n="learnMode.title">学习方式</div>
-            <div class="desc" data-i18n="learnMode.desc">本地比对不用 LLM；LLM 把关能挡掉学错的词，并把词条整理成完整的词；完全交给 LLM 最准，但每次修改都会调用 LLM。后两种需要配置 LLM，没配置时按本地比对</div>
-          </div>
-          <div class="control">
-            <select data-key="learn_mode">
-              <option value="mechanical" data-i18n="learnMode.mechanical">1 · 本地比对</option>
-              <option value="hybrid" data-i18n="learnMode.hybrid">2 · 本地比对 + LLM 把关</option>
-              <option value="llm" data-i18n="learnMode.llm">3 · 完全交给 LLM</option>
-            </select>
-          </div>
-        </div>
-        <div class="card">
-          <span class="ico">&#xE73E;</span>
-          <div class="text">
-            <div class="title" data-i18n="learnDefault.title">学到新词时</div>
-            <div class="desc" data-i18n="learnDefault.desc">常学错就选默认不加入，提示出现时对的才点「添加」；大多学对就选默认加入，错的点「撤销」</div>
-          </div>
-          <div class="control">
-            <select data-key="learn_default">
-              <option value="accept" data-i18n="learnDefault.accept">默认加入，可撤销</option>
-              <option value="reject" data-i18n="learnDefault.reject">默认不加入，点「添加」才加入</option>
-            </select>
-          </div>
-        </div>
-        <div class="card">
           <span class="ico">&#xE8B7;</span>
           <div class="text">
-            <div class="title" data-i18n="vocabMax.title">词库大小上限</div>
-            <div class="desc" id="vocab-size-desc"></div>
+            <div class="title" data-i18n="vocabMax.title">词条数上限</div>
+            <div class="desc" data-i18n="vocabMax.desc">自动学到的词条超出上限时，删掉最少用到、最久没用到的；手动添加的不会删</div>
           </div>
           <div class="control">
-            <label class="num"><input type="number" min="16" max="1048576" step="1024" data-key="vocab_max_kb" data-type="int"><span>KB</span></label>
+            <label class="num"><input type="number" min="20" max="5000" step="10" data-key="vocab_max_terms" data-type="int"></label>
           </div>
         </div>
       </div>
@@ -360,7 +333,7 @@
       <div class="group">
         <div class="card vocab-add">
           <input type="text" id="vocab-term" spellcheck="false" data-i18n-placeholder="vocab.termPh" placeholder="正确写法，如 Aoide">
-          <input type="text" id="vocab-variants" spellcheck="false" data-i18n-placeholder="vocab.variantsPh" placeholder="常被识别成（可选，逗号分隔）">
+          <input type="text" id="vocab-heard" spellcheck="false" data-i18n-placeholder="vocab.variantsPh" placeholder="常被识别成（可选，用来找到它，逗号分隔）">
           <button class="btn accent" id="vocab-add-btn" data-i18n="btn.add">添加</button>
         </div>
       </div>

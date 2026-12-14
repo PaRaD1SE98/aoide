@@ -10,7 +10,6 @@ mod keys;
 mod learn;
 #[cfg(test)]
 mod learn_eval;
-mod learned_card;
 mod llm;
 mod models;
 mod notice;
@@ -249,8 +248,8 @@ fn save_settings(
     if models::find(&config.model).is_none() {
         return Err(trf!("未知模型：{}", "Unknown model: {}", "不明なモデルです: {}", config.model));
     }
-    if config.vocab_max_kb < 16 {
-        return Err(i18n::tr("词库大小上限不能小于 16 KB", "The vocabulary size limit must be at least 16 KB", "単語帳のサイズ上限は 16 KB 以上にしてください").into());
+    if (config.vocab_max_terms as usize) < vocab::MIN_LIMIT {
+        return Err(trf!("词条数上限不能小于 {}", "The term limit must be at least {}", "単語数の上限は {} 以上にしてください", vocab::MIN_LIMIT));
     }
     if config.min_duration >= config.max_duration {
         return Err(trf!(
@@ -382,9 +381,9 @@ fn log_focus_diagnosis() {
     }
 }
 
-/// 有小窗（结果卡片、词条入库提示、提示小窗）开着时，让键盘钩子用 Esc 关闭它们
+/// 有小窗（结果卡片、提示小窗、翻译核对小窗）开着时，让键盘钩子用 Esc 关闭它们
 pub(crate) fn refresh_dismiss_key() {
-    hotkeys::set_dismiss_armed(result_card::is_open() || learned_card::is_open() || notice::is_open() || translate_card::is_review_open());
+    hotkeys::set_dismiss_armed(result_card::is_open() || notice::is_open() || translate_card::is_review_open());
 }
 
 /// 用默认浏览器打开网址（只允许 https）
@@ -410,20 +409,14 @@ fn open_licenses(app: AppHandle) -> Result<(), String> {
 
 /// 词库：全部词条
 #[tauri::command]
-fn get_vocab() -> Vec<vocab::Entry> {
+fn get_vocab() -> Vec<vocab::Term> {
     vocab::all()
 }
 
-/// 词库文件当前的大小（字节）
+/// 词库：手动添加（写法已存在时合并误识别写法）
 #[tauri::command]
-fn get_vocab_size() -> u64 {
-    vocab::size()
-}
-
-/// 词库：手动添加（正确写法已存在时合并误识别写法）
-#[tauri::command]
-fn add_vocab(term: String, variants: Vec<String>) -> Result<(), String> {
-    vocab::add_manual(&term, &variants)
+fn add_vocab(term: String, heard: Vec<String>) -> Result<(), String> {
+    vocab::add_manual(&term, &heard)
 }
 
 #[tauri::command]
@@ -432,36 +425,8 @@ fn remove_vocab(id: u64) {
 }
 
 #[tauri::command]
-fn remove_vocab_variant(id: u64, text: String) {
-    vocab::remove_variant(id, &text)
-}
-
-#[tauri::command]
-fn set_vocab_enabled(id: u64, enabled: bool) {
-    vocab::set_enabled(id, enabled)
-}
-
-/// 词条入库提示：读取当前列出的词条
-#[tauri::command]
-fn get_learned(app: AppHandle) -> learned_card::View {
-    learned_card::view(&app)
-}
-
-/// 词条入库提示（默认拒绝时）：添加
-#[tauri::command]
-fn add_learned(app: AppHandle) {
-    learned_card::add(&app)
-}
-
-/// 词条入库提示：撤销
-#[tauri::command]
-fn undo_learned(app: AppHandle) {
-    learned_card::undo(&app)
-}
-
-#[tauri::command]
-fn close_learned(app: AppHandle) {
-    learned_card::close(&app)
+fn remove_vocab_heard(id: u64, text: String) {
+    vocab::remove_heard(id, &text)
 }
 
 /// 手动检查更新：返回新版本信息，已是最新时返回 None
@@ -505,18 +470,6 @@ pub fn run() {
                 result_card::show(app, i18n::tr("没有检测到输入框，识别结果如下", "No input box detected. Here is the transcript", "入力欄が見つからないため、認識結果をここに表示します"), "这是一段测试文字：今天下午三点的会议改到明天上午十点，请大家提前准备好季度汇报材料。");
                 return;
             }
-            // 仅调试版：带 --demo-learned 时模拟学到一个词条，弹出入库提示（--demo-learned=ask 为默认拒绝的样子）。
-            // 延迟一下再弹：等这次启动带出来的临时控制台关掉，小窗记下的「之前的前台窗口」才是真实的
-            #[cfg(debug_assertions)]
-            if let Some(arg) = _args.iter().find(|a| a.starts_with("--demo-learned")) {
-                let (app, ask) = (app.clone(), arg.ends_with("=ask"));
-                std::thread::spawn(move || {
-                    std::thread::sleep(Duration::from_millis(1500));
-                    let c = learn::Correction { wrong: "思维到图".into(), right: "思维导图".into(), score: 1.0 };
-                    learned_card::show(&app, vec![c], ask);
-                });
-                return;
-            }
             open_settings(app)
         }))
         .plugin(
@@ -542,7 +495,6 @@ pub fn run() {
         .manage(updater::UpdaterState::default())
         .manage(Downloads::default())
         .manage(result_card::ResultState::default())
-        .manage(learned_card::LearnedState::default())
         .manage(notice::NoticeState::default())
         .manage(translate_card::TranslateState::default())
         .invoke_handler(tauri::generate_handler![
@@ -560,15 +512,9 @@ pub fn run() {
             copy_result,
             close_result,
             get_vocab,
-            get_vocab_size,
             add_vocab,
             remove_vocab,
-            remove_vocab_variant,
-            set_vocab_enabled,
-            get_learned,
-            add_learned,
-            undo_learned,
-            close_learned,
+            remove_vocab_heard,
             get_notice,
             close_notice,
             translate_card::get_translate,

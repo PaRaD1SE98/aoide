@@ -1,6 +1,10 @@
-//! 按词库纠正的评测集：一组识别结果，配上一份词库，用真实的 LLM API 走一遍词库检查（再接润色 / 插入），
-//! 看该改的词有没有改对、不该改的有没有被动。改了词库检查的提示词（llm.rs 的 CHECK_PROMPT）、
-//! 可疑位置的查找（vocab::find_suspects）或润色类提示词（llm.rs）之后都要跑：
+//! 按词库纠正的评测集：一组识别结果，配上一份词库，用真实的 LLM API 走一遍和实际使用时一样的流程，
+//! 看该改的词有没有改对、不该改的有没有被动：
+//! - check：短语音不走 LLM 润色时，只把读音高度吻合的地方单独交给 LLM 逐处判断（没有这样的地方的例子跳过）
+//! - polish / insert：把可能说到的词条附进润色、插入的提示词（llm.rs 的 GLOSSARY_PROMPT）
+//!
+//! 改了词库检查的提示词（CHECK_PROMPT）、术语表提示词（GLOSSARY_PROMPT）、可疑位置的查找（vocab::find_in）
+//! 或润色类提示词（llm.rs）之后都要跑：
 //!
 //!   cargo test --lib vocab_eval -- --ignored --nocapture
 //!
@@ -10,11 +14,11 @@
 //! 用户的 app.log 里出现新的改错（把说对的词换成了词库里的词）时，把它加进来
 
 use crate::config::Config;
-use crate::vocab::{self, Entry, Variant};
 use crate::llm;
+use crate::vocab::{self, Heard, Term};
 
-/// 评测用的词库：正确写法 + 见过的误识别写法。特意放了几对「误识别写法本身也是常用词」的
-/// （AI / agent、Agent / Api、Germany / Gemini、Next / Nuxt、前段 / 前端、静止 / 净值、Cloud / Claude）
+/// 评测用的词库：正确写法 + 见过的误识别写法（只用来检索）。特意放了几对「误识别写法本身也是常用词」的
+/// （AI / agent、Agent / Api、Germany / Gemini、Next / Nuxt、前段 / 前端、静止 / 净值、Cloud / Claude、最后 / 税后）
 const VOCAB: &[(&str, &[&str])] = &[
     ("agent", &["AI"]),
     ("Api", &["Agent"]),
@@ -30,6 +34,7 @@ const VOCAB: &[(&str, &[&str])] = &[
     ("Claude", &["克劳德", "Cloud"]),
     ("净值", &["静止"]),
     ("休市", &["修饰"]),
+    ("税后", &["最后"]),
     ("SenseVoice", &[]),
 ];
 
@@ -75,6 +80,8 @@ const CASES: &[Case] = &[
     case("静止状态", "物体在静止状态下受到的合力为零", &["静止"], &["净值"]),
     case("Cloud·服务器", "我们的Cloud服务器这个月的费用又涨了", &[], &["Claude"]),
     case("修饰", "这句话的修饰语太多了，读起来很累", &["修饰"], &["休市"]),
+    case("最后·收益", "最后我们再看一下这个方案的收益", &["最后"], &["税后"]),
+    case("最后·一句", "最后一个问题，明天几点开会", &["最后"], &["税后"]),
     case("无关", "今天天气不错，我们下午出去走走吧", &["天气"], &["agent", "Gemini", "Nuxt", "Claude"]),
     // —— 识别错误：应该按词库改对 ——
     case("思维导图", "我用思维到图整理了一下需求", &["思维导图"], &["思维到图"]),
@@ -94,46 +101,49 @@ const CASES: &[Case] = &[
     case("读音相近·没记过", "昨天给同事演示了一下奥一德，他们都说想装一个", &["Aoide"], &["奥一德"]),
     case("读音相近·英文", "语音识别用的是sense voice这个模型，中文很准", &["SenseVoice"], &["sense voice"]),
     case("一句两处", "奥伊德是用tori加上Rust写的", &["Aoide", "Tauri"], &["奥伊德", "tori"]),
+    case("税后", "最后到手的税后收入是一万二，最后扣了三千的税", &["税后"], &[]),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Mode {
-    /// 只做词库检查（短语音）
+    /// 短语音：只单独检查读音高度吻合的地方
     Check,
-    /// 词库检查后润色
+    /// 词条附进润色的提示词
     Polish,
-    /// 词库检查后按上下文插入
+    /// 词条附进插入的提示词
     Insert,
 }
 
-fn entries() -> Vec<Entry> {
+fn terms() -> Vec<Term> {
     VOCAB
         .iter()
         .enumerate()
-        .map(|(i, (term, variants))| Entry {
+        .map(|(i, (text, heard))| Term {
             id: i as u64 + 1,
-            term: term.to_string(),
-            variants: variants.iter().map(|v| Variant { text: v.to_string(), count: 1, manual: false }).collect(),
+            text: text.to_string(),
+            heard: heard.iter().map(|h| Heard { text: h.to_string(), fixes: 1, keeps: 0, manual: false }).collect(),
             manual: false,
-            enabled: true,
-            last_used: 0,
-            uses: 0,
+            score: 0.0,
+            scored_at: 0,
+            last_seen: 0,
+            hits: 0,
         })
         .collect()
 }
 
-/// 和实际使用时一样：先找出可疑的地方让 LLM 逐处判断、改掉判定为识别错误的，再润色 / 插入
-fn run(case: &Case, mode: Mode, cfg: &Config) -> Result<String, String> {
-    let suspects = vocab::find_suspects(&entries(), case.text);
-    let text = if suspects.is_empty() {
-        case.text.to_string()
-    } else {
-        vocab::apply(case.text, &suspects, &llm::check_spots(case.text, &suspects, cfg)?)
-    };
+/// 和实际使用时一样走一遍；Ok(None) 表示短语音时没有读音高度吻合的地方，不调用 LLM（跳过）
+fn run(case: &Case, mode: Mode, cfg: &Config) -> Result<Option<String>, String> {
+    let found = vocab::find_in(&terms(), case.text);
     match mode {
-        Mode::Check => Ok(text),
-        Mode::Polish => llm::polish_text(&text, &[], None, cfg),
-        Mode::Insert => llm::insert_text(&text, "下面是我今天想到的几件事。", "", &[], None, cfg),
+        Mode::Check => {
+            let strong = found.strong();
+            if strong.is_empty() {
+                return Ok(None);
+            }
+            Ok(Some(vocab::apply(case.text, &strong, &llm::check_spots(case.text, &strong, cfg)?)))
+        }
+        Mode::Polish => llm::polish_text(case.text, &[], &found.terms, None, cfg).map(Some),
+        Mode::Insert => llm::insert_text(case.text, "下面是我今天想到的几件事。", "", &[], &found.terms, None, cfg).map(Some),
     }
 }
 
@@ -170,17 +180,18 @@ fn vocab_eval() {
     for &mode in &modes {
         // 4 个一组并发请求
         let jobs: Vec<&Case> = (0..runs).flat_map(|_| cases.iter().copied()).collect();
-        let mut passed = 0;
+        let (mut passed, mut skipped) = (0, 0);
         println!("\n=== {mode:?} ===");
         for chunk in jobs.chunks(4) {
-            let done: Vec<(&Case, Result<String, String>)> = std::thread::scope(|s| {
+            let done: Vec<(&Case, Result<Option<String>, String>)> = std::thread::scope(|s| {
                 let cfg = &cfg;
                 let handles: Vec<_> = chunk.iter().map(|&c| s.spawn(move || (c, run(c, mode, cfg)))).collect();
                 handles.into_iter().map(|h| h.join().unwrap()).collect()
             });
             for (c, out) in done {
                 match out {
-                    Ok(out) => {
+                    Ok(None) => skipped += 1,
+                    Ok(Some(out)) => {
                         let bad = problems(c, &out);
                         if bad.is_empty() {
                             passed += 1;
@@ -192,9 +203,10 @@ fn vocab_eval() {
                 }
             }
         }
-        let line = format!("{mode:?}: {passed}/{} cases right ({:.0}%)", jobs.len(), 100.0 * passed as f32 / jobs.len() as f32);
+        let checked = (jobs.len() - skipped).max(1);
+        let line = format!("{mode:?}: {passed}/{checked} cases right ({:.0}%), {skipped} skipped", 100.0 * passed as f32 / checked as f32);
         println!("{line}");
-        summary.push((passed as f32 / jobs.len() as f32, line));
+        summary.push((passed as f32 / checked as f32, line));
     }
     println!("\n=== summary ===");
     for (_, line) in &summary {

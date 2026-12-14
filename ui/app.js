@@ -14,7 +14,6 @@ let downloading = null;
 let systemLanguage = "zh";
 let defaultPrompts = {};
 let defaults = null; // 默认值 { config, autostart }
-let vocabBytes = 0; // 词库文件当前的大小
 let translateLanguage = { set() {} }; // 翻译目标语言的选择框（bind 时创建）
 
 // === 恢复默认 ===
@@ -221,7 +220,6 @@ function applyLanguage() {
   applyI18n(resolveLang(state.config.ui_language));
   renderModels();
   renderSource();
-  renderVocabSize();
   translateLanguage.set(state.config.translate_language); // 语言名按新的界面语言显示
   renderVocab();
   renderPermissions();
@@ -254,15 +252,7 @@ let vocab = [];
 
 async function loadVocab() {
   vocab = await invoke("get_vocab");
-  vocabBytes = await invoke("get_vocab_size");
   renderVocab();
-  renderVocabSize();
-}
-
-/** 词库大小：当前占用 / 上限 */
-function renderVocabSize() {
-  const kb = (bytes) => (bytes >= 1024 * 1024 ? `${(bytes / 1024 / 1024).toFixed(1)} MB` : `${(bytes / 1024).toFixed(1)} KB`);
-  $("vocab-size-desc").textContent = t("vocabMax.desc", { used: kb(vocabBytes) });
 }
 
 function el(tag, props = {}, ...children) {
@@ -322,40 +312,38 @@ async function refreshPermissions() {
 
 function renderVocab() {
   const q = $("vocab-search").value.trim().toLowerCase();
-  const match = (e) => !q || e.term.toLowerCase().includes(q) || e.variants.some((v) => v.text.toLowerCase().includes(q));
-  const list = [...vocab].sort((a, b) => b.id - a.id).filter(match);
+  const match = (e) => !q || e.text.toLowerCase().includes(q) || e.heard.some((h) => h.text.toLowerCase().includes(q));
+  const list = [...vocab].sort((a, b) => Math.max(b.id / 1000, b.last_seen) - Math.max(a.id / 1000, a.last_seen)).filter(match);
   $("vocab-count").textContent = vocab.length ? t("vocab.count", { n: vocab.length }) : "";
   $("vocab-empty").hidden = list.length > 0;
   $("vocab-empty").textContent = vocab.length ? t("vocab.noMatch") : t("vocab.empty");
   $("vocab-list").replaceChildren(...list.map((e) => {
-    const chips = e.variants.length
-      ? e.variants.map((v) => {
+    const chips = e.heard.length
+      ? e.heard.map((h) => {
           const remove = el("button", { innerHTML: "&#xE711;", title: t("vocab.removeVariant") });
-          remove.addEventListener("click", () => invoke("remove_vocab_variant", { id: e.id, text: v.text }).then(loadVocab));
-          const times = v.count >= 2 ? el("span", { className: "times", textContent: " " + t("vocab.times", { n: v.count }) }) : "";
-          return el("span", { className: "chip" }, v.text, times, remove);
+          remove.addEventListener("click", () => invoke("remove_vocab_heard", { id: e.id, text: h.text }).then(loadVocab));
+          const times = h.fixes >= 2 ? el("span", { className: "times", textContent: " " + t("vocab.times", { n: h.fixes }) }) : "";
+          return el("span", { className: "chip" }, h.text, times, remove);
         })
       : [el("span", { className: "desc", textContent: t("vocab.noVariants") })];
-    const toggle = el("input", { type: "checkbox", checked: e.enabled });
-    toggle.addEventListener("input", () => invoke("set_vocab_enabled", { id: e.id, enabled: toggle.checked }).then(loadVocab));
     const del = el("button", { className: "btn icon-btn", innerHTML: "&#xE74D;", title: t("vocab.delete") });
     del.addEventListener("click", () => invoke("remove_vocab", { id: e.id }).then(loadVocab));
-    return el("div", { className: "card vocab-entry" + (e.enabled ? "" : " off") },
+    return el("div", { className: "card vocab-entry" },
       el("span", { className: "ico", innerHTML: e.manual ? "&#xE70F;" : "&#xE945;" }),
       el("div", { className: "text" },
-        el("div", { className: "title" }, e.term, el("span", { className: "badge", textContent: t(e.manual ? "vocab.manual" : "vocab.learned") })),
+        el("div", { className: "title" }, e.text, el("span", { className: "badge", textContent: t(e.manual ? "vocab.manual" : "vocab.learned") })),
         el("div", { className: "chips" }, ...chips)),
-      el("div", { className: "control" }, el("label", { className: "toggle", title: t("vocab.enable") }, toggle, el("span")), del));
+      el("div", { className: "control" }, del));
   }));
 }
 
 async function addVocab() {
   const term = $("vocab-term").value.trim();
-  const variants = $("vocab-variants").value.split(/[,，、;；]/).map((s) => s.trim()).filter(Boolean);
+  const heard = $("vocab-heard").value.split(/[,，、;；]/).map((s) => s.trim()).filter(Boolean);
   try {
-    await invoke("add_vocab", { term, variants });
+    await invoke("add_vocab", { term, heard });
     $("vocab-term").value = "";
-    $("vocab-variants").value = "";
+    $("vocab-heard").value = "";
     $("vocab-term").focus();
     await loadVocab();
   } catch (e) {
@@ -495,7 +483,7 @@ function bind() {
   });
 
   $("vocab-add-btn").addEventListener("click", addVocab);
-  for (const id of ["vocab-term", "vocab-variants"]) {
+  for (const id of ["vocab-term", "vocab-heard"]) {
     $(id).addEventListener("keydown", (e) => e.key === "Enter" && addVocab());
   }
   $("vocab-search").addEventListener("input", renderVocab);
