@@ -1,0 +1,77 @@
+name: Bug report
+description: Something doesn't work as it should
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting! You can write in English, 中文 or 日本語.
+        For a security problem, please don't open an issue: see [SECURITY.md](https://github.com/PaRaD1SE98/aoide/blob/main/SECURITY.md).
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What did you do, what did you expect, and what happened instead?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Which app were you typing into? Does it happen every time?
+      placeholder: |
+        1. Open ...
+        2. Tap Right Alt and say ...
+        3. ...
+  - type: input
+    id: version
+    attributes:
+      label: Aoide version
+      description: Shown under Settings → About
+      placeholder: "0.6.0"
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options:
+        - Windows 11
+        - Windows 10
+        - macOS (Apple silicon)
+        - macOS (Intel)
+    validations:
+      required: true
+  - type: input
+    id: os-version
+    attributes:
+      label: OS version and keyboard layout
+      placeholder: "Windows 11 24H2, US keyboard / macOS 15.5, JIS keyboard"
+  - type: dropdown
+    id: engine
+    attributes:
+      label: Speech recognition
+      options:
+        - SenseVoice (local)
+        - Whisper model (local)
+        - Speech recognition API
+        - Not related
+  - type: dropdown
+    id: llm
+    attributes:
+      label: LLM
+      options:
+        - OpenAI-compatible API
+        - Claude Code
+        - Codex
+        - Antigravity
+        - No LLM set up
+        - Not related
+  - type: textarea
+    id: log
+    attributes:
+      label: Log
+      description: |
+        The relevant lines from `%APPDATA%\Aoide\logs\app.log` (Windows) or `~/Library/Application Support/Aoide/logs/app.log` (macOS).
+        **The log contains your transcripts: remove anything private before pasting.**
+      render: text
