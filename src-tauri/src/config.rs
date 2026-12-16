@@ -3,6 +3,60 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+/// LLM 的调用方式（按优先顺序排列在 Config::llm_sources 里）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LlmSource {
+    Claude,
+    Codex,
+    Antigravity,
+    Api,
+}
+
+impl LlmSource {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim() {
+            "claude" => Some(Self::Claude),
+            "codex" => Some(Self::Codex),
+            "antigravity" => Some(Self::Antigravity),
+            "api" => Some(Self::Api),
+            _ => None,
+        }
+    }
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+            Self::Antigravity => "antigravity",
+            Self::Api => "api",
+        }
+    }
+
+    /// 面向用户的名称（通知、日志）
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Claude => "Claude Code",
+            Self::Codex => "Codex",
+            Self::Antigravity => "Antigravity",
+            Self::Api => crate::i18n::tr("OpenAI 格式 API", "OpenAI-compatible API", "OpenAI 互換 API"),
+        }
+    }
+
+    pub fn cli_tool(self) -> Option<crate::cli::Tool> {
+        match self {
+            Self::Claude => Some(crate::cli::Tool::Claude),
+            Self::Codex => Some(crate::cli::Tool::Codex),
+            Self::Antigravity => Some(crate::cli::Tool::Antigravity),
+            Self::Api => None,
+        }
+    }
+
+    /// 能不能附带屏幕截图（Antigravity 的打印模式只收文字）
+    pub fn takes_images(self) -> bool {
+        self != Self::Antigravity
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Config {
@@ -44,9 +98,10 @@ pub struct Config {
     pub builtin_mic_for_bluetooth: bool,
     /// 启用 LLM 润色（没配置 LLM 时自动跳过）
     pub polish: bool,
-    /// LLM 的调用方式："api" 为 OpenAI 格式 API；"claude" / "codex" / "antigravity" 为本机的命令行工具，
+    /// LLM 调用方式的优先顺序（按从前到后依次尝试，前一个受限或失败时自动切换到下一个）：
+    /// "api" 为 OpenAI 格式 API；"claude" / "codex" / "antigravity" 为本机的命令行工具，
     /// 用它们已登录的账号（订阅额度），不按 token 另外计费（见 cli.rs）
-    pub llm_source: String,
+    pub llm_sources: Vec<String>,
     /// 用 Claude Code 时的模型（--model，如 sonnet、haiku）；留空用它的默认模型。
     /// 评测里 sonnet 调低思考强度后和 haiku 一样快，而 haiku 润色时会擅自翻译（见 vocab_eval.rs）
     pub claude_model: String,
@@ -134,7 +189,7 @@ impl Default for Config {
             polish_api: String::new(),
             polish_api_key: String::new(),
             polish_model: String::new(),
-            llm_source: "api".into(),
+            llm_sources: vec!["api".into()],
             claude_model: "sonnet".into(),
             codex_model: String::new(),
             antigravity_model: String::new(),
@@ -226,21 +281,67 @@ fn config_file() -> PathBuf {
 }
 
 impl Config {
-    /// LLM 配置好了没有：选了命令行工具，或者填了 API 地址
-    pub fn llm_ready(&self) -> bool {
-        crate::cli::Tool::of(self).is_some() || !self.polish_api.trim().is_empty()
+    /// 按优先顺序返回已启用且合法的调用方式（去重）
+    pub fn llm_sources(&self) -> Vec<LlmSource> {
+        let mut out = Vec::new();
+        for s in &self.llm_sources {
+            if let Some(src) = LlmSource::parse(s) {
+                if !out.contains(&src) {
+                    out.push(src);
+                }
+            }
+        }
+        out
     }
 
-    pub fn load() -> Self {
-        let mut cfg: Config = std::fs::read_to_string(config_file())
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
+    /// 按优先顺序返回当前可以尝试的调用方式：去掉了还没填 API 地址的 api
+    pub fn runnable_llm_sources(&self) -> Vec<LlmSource> {
+        self.llm_sources()
+            .into_iter()
+            .filter(|&s| s != LlmSource::Api || !self.polish_api.trim().is_empty())
+            .collect()
+    }
+
+    /// 清理未知或重复的调用方式，保持优先顺序
+    pub fn normalize_llm_sources(&mut self) {
+        self.llm_sources = self.llm_sources().into_iter().map(|s| s.id().to_string()).collect();
+    }
+
+    /// LLM 配置好了没有：优先列表里至少有一条可用的调用方式（命令行工具，或填了 API 地址的 API）
+    pub fn llm_ready(&self) -> bool {
+        !self.runnable_llm_sources().is_empty()
+    }
+
+    /// 是否有至少一条可用调用方式支持屏幕截图
+    pub fn llm_takes_images(&self) -> bool {
+        self.runnable_llm_sources().into_iter().any(LlmSource::takes_images)
+    }
+
+    pub(crate) fn from_json(raw: Option<&str>) -> Self {
+        let Some(raw) = raw else {
+            return Self::default();
+        };
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) else {
+            return Self::default();
+        };
+        let mut cfg: Config = serde_json::from_value(value.clone()).unwrap_or_default();
+        // 旧版配置只有一个 llm_source 字符串：升级时迁移为单元素列表，不擅自启用用户没选过的路线
+        if value.get("llm_sources").is_none() {
+            if let Some(old) = value.get("llm_source").and_then(|v| v.as_str()) {
+                let migrated = LlmSource::parse(old).unwrap_or(LlmSource::Api);
+                cfg.llm_sources = vec![migrated.id().into()];
+            }
+        }
+        cfg.normalize_llm_sources();
         // 旧版（Python）用 cuda 表示 GPU
         if cfg.device != "cpu" {
             cfg.device = "gpu".into();
         }
         cfg
+    }
+
+    pub fn load() -> Self {
+        Self::from_json(std::fs::read_to_string(config_file()).ok().as_deref())
     }
 
     pub fn save(&self) -> std::io::Result<()> {
@@ -264,5 +365,52 @@ impl Config {
     /// 用语音识别 API 而不是本地模型
     pub fn speech_via_api(&self) -> bool {
         self.speech_source == "api"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migrates_legacy_llm_source() {
+        let cfg = Config::from_json(Some(r#"{"llm_source": "claude", "polish_api": "https://example.com/v1"}"#));
+        assert_eq!(cfg.llm_sources(), [LlmSource::Claude]);
+        assert!(cfg.llm_ready());
+
+        // 未知值退回 api（与旧版行为一致）
+        let cfg = Config::from_json(Some(r#"{"llm_source": "unknown"}"#));
+        assert_eq!(cfg.llm_sources(), [LlmSource::Api]);
+        assert!(!cfg.llm_ready());
+    }
+
+    #[test]
+    fn preserves_explicit_llm_sources_and_normalizes() {
+        // 显式置空时不再回读旧字段
+        let cfg = Config::from_json(Some(r#"{"llm_source": "claude", "llm_sources": []}"#));
+        assert!(cfg.llm_sources().is_empty());
+        assert!(!cfg.llm_ready());
+
+        // 去重并过滤非法项
+        let cfg = Config::from_json(Some(r#"{"llm_sources": ["claude", "bogus", "codex", "claude", "api"]}"#));
+        assert_eq!(cfg.llm_sources(), [LlmSource::Claude, LlmSource::Codex, LlmSource::Api]);
+        // polish_api 未填时 api 不算可运行路线
+        assert_eq!(cfg.runnable_llm_sources(), [LlmSource::Claude, LlmSource::Codex]);
+    }
+
+    #[test]
+    fn checks_image_capability_across_routes() {
+        let mut cfg = Config::default();
+        cfg.llm_sources = vec!["antigravity".into()];
+        assert!(!cfg.llm_takes_images());
+
+        cfg.llm_sources = vec!["antigravity".into(), "claude".into()];
+        assert!(cfg.llm_takes_images());
+
+        // api 未配置时不算支持图片的可用路线
+        cfg.llm_sources = vec!["antigravity".into(), "api".into()];
+        assert!(!cfg.llm_takes_images());
+        cfg.polish_api = "https://api.openai.com/v1".into();
+        assert!(cfg.llm_takes_images());
     }
 }

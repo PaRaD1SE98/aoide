@@ -1,12 +1,14 @@
-//! LLM 润色 / 修订：调用 OpenAI 格式 API，或本机的命令行工具（Claude Code、Codex，见 cli.rs）
+//! LLM 润色 / 修订：按设置的优先顺序依次调用 OpenAI 格式 API 或本机的命令行工具（Claude Code、Codex、Antigravity，见 cli.rs）
 
-use crate::config::Config;
+use crate::config::{Config, LlmSource};
 use serde_json::{json, Value};
 use crate::screen::Shot;
 use crate::vocab::Suspect;
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// 内置的输出风格提示词（设置页可自定义）：润色、插入、修订、翻译共用，作为 system 消息发送，
 /// 规定写出来的文字怎么排版、怎么措辞；各任务的提示词（作为 user 消息）只写要做什么、有什么特殊要求。
@@ -216,6 +218,260 @@ struct Api<'a> {
 struct HttpError {
     status: Option<u16>,
     message: String,
+    retry_after: Option<Duration>,
+}
+
+/// 一次 LLM 调用失败的原因类别：用于决定是否去掉截图重试，以及暂时跳过这条路线多久
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FailureKind {
+    /// 额度用完 / 触发限流（HTTP 429/402，或命令行报 quota / rate limit / 5-hour limit 等）
+    RateLimited,
+    /// 未安装 / 未登录 / 鉴权失败（HTTP 401/403，或 not found / not signed in / invalid api key 等）
+    Unavailable,
+    /// 超时 / 服务端过载 / 网络故障（HTTP 5xx / timeout / connection 等）
+    Transient,
+    /// 其他错误（模型不支持图片、参数不兼容、返回为空等）
+    Other,
+}
+
+#[derive(Debug, Clone)]
+struct CallError {
+    kind: FailureKind,
+    message: String,
+    retry_after: Option<Duration>,
+}
+
+/// 各失败类别的冷却时长（仅在配置了多条调用路线时生效，避免每次口述都卡在已知受限的路线）
+const RATE_LIMIT_COOLDOWN: Duration = Duration::from_secs(10 * 60);
+const RATE_LIMIT_MIN_COOLDOWN: Duration = Duration::from_secs(30);
+const RATE_LIMIT_MAX_COOLDOWN: Duration = Duration::from_secs(15 * 60);
+const UNAVAILABLE_COOLDOWN: Duration = Duration::from_secs(10 * 60);
+const TRANSIENT_COOLDOWN: Duration = Duration::from_secs(2 * 60);
+const OTHER_COOLDOWN: Duration = Duration::from_secs(60);
+/// 当所有未冷却的路线都失败时，距上次失败至少过了这么久的冷却路线允许作为兜底再试一次
+const REPROBE_AFTER: Duration = Duration::from_secs(60);
+
+#[derive(Clone, Debug)]
+struct CooldownEntry {
+    failed_at: Instant,
+    until: Instant,
+    reason: String,
+}
+
+/// 发给前端设置页的冷却状态
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct CooldownInfo {
+    pub source: &'static str,
+    pub remaining_secs: u64,
+    pub reason: String,
+}
+
+/// 当前调用从高优先级路线切换到了备用路线（用于在界面上温和提示一次）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FallbackNotice {
+    pub from: LlmSource,
+    pub to: LlmSource,
+}
+
+impl FallbackNotice {
+    pub fn message(self) -> String {
+        crate::trf!(
+            "{} 不可用，已自动切换为 {}",
+            "{} is unavailable; switched to {}",
+            "{} が使えないため、{} に切り替えました",
+            self.from.display_name(),
+            self.to.display_name()
+        )
+    }
+}
+
+/// 各调用路线的冷却表
+static COOLDOWNS: Mutex<Option<HashMap<LlmSource, CooldownEntry>>> = Mutex::new(None);
+/// 用户按取消键时推进：多路线回退循环里发现变了就不再继续尝试下一条路线
+static CANCEL_SEQ: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    /// 当前线程最近一次成功的 LLM 调用是否走了备用路线：
+    /// None = 本次未成功调用 LLM；Some(None) = 用的是第一优先路线；Some(Some(fb)) = 切到了备用路线
+    static LAST_FALLBACK: Cell<Option<Option<FallbackNotice>>> = const { Cell::new(None) };
+}
+
+/// 取消进行中的多路线回退（由 controller::cancel 调用）
+pub fn cancel_pending() {
+    CANCEL_SEQ.fetch_add(1, Ordering::Relaxed);
+}
+
+/// 取出当前线程最近一次成功 LLM 调用的回退信息（None 表示本次未成功调用 LLM）
+pub fn take_last_fallback() -> Option<Option<FallbackNotice>> {
+    LAST_FALLBACK.with(|c| c.take())
+}
+
+/// 清除全部路线的冷却（例如修改了通用设置或用户手动恢复）
+pub fn clear_cooldowns() {
+    if let Some(map) = COOLDOWNS.lock().unwrap().as_mut() {
+        map.clear();
+    }
+}
+
+/// 清除某一条路线的冷却
+pub fn clear_cooldown(source: LlmSource) {
+    if let Some(map) = COOLDOWNS.lock().unwrap().as_mut() {
+        map.remove(&source);
+    }
+}
+
+/// 当前仍在冷却中的路线列表（设置页展示用）
+pub fn cooldowns() -> Vec<CooldownInfo> {
+    let now = Instant::now();
+    let mut guard = COOLDOWNS.lock().unwrap();
+    let Some(map) = guard.as_mut() else {
+        return Vec::new();
+    };
+    map.retain(|_, entry| entry.until > now);
+    map.iter()
+        .map(|(&source, entry)| CooldownInfo {
+            source: source.id(),
+            remaining_secs: entry.until.saturating_duration_since(now).as_secs().max(1),
+            reason: entry.reason.clone(),
+        })
+        .collect()
+}
+
+/// 按当前优先顺序与冷却状态，下一次请求首选的路线（用于开始录音时决定是否预热 Antigravity）
+pub fn preferred_source(cfg: &Config) -> Option<LlmSource> {
+    let routes = cfg.runnable_llm_sources();
+    if routes.is_empty() {
+        return None;
+    }
+    let now = Instant::now();
+    let guard = COOLDOWNS.lock().unwrap();
+    let cooled = |s: &LlmSource| guard.as_ref().and_then(|m| m.get(s)).is_some_and(|e| e.until > now);
+    routes.iter().copied().find(|s| !cooled(s)).or_else(|| routes.first().copied())
+}
+
+/// 根据 HTTP 状态码与错误信息归类失败原因
+pub(crate) fn classify_error(status: Option<u16>, message: &str) -> FailureKind {
+    match status {
+        Some(429 | 402) => return FailureKind::RateLimited,
+        Some(401 | 403) => return FailureKind::Unavailable,
+        Some(500..=599) => return FailureKind::Transient,
+        _ => {}
+    }
+    let lower = message.to_lowercase();
+    if lower.contains("rate limit")
+        || lower.contains("rate_limit")
+        || lower.contains("ratelimit")
+        || lower.contains("quota")
+        || lower.contains("usage limit")
+        || lower.contains("5-hour limit")
+        || lower.contains("weekly limit")
+        || lower.contains("daily limit")
+        || (lower.contains("hit your") && lower.contains("limit"))
+        || lower.contains("out of usage")
+        || lower.contains("out of extra usage")
+        || lower.contains("credit balance")
+        || lower.contains("insufficient_quota")
+        || lower.contains("billing")
+        || lower.contains("too many requests")
+        || lower.contains("resource_exhausted")
+        || lower.contains("resource exhausted")
+        || lower.contains("http 429")
+        || lower.contains("status 429")
+        || lower.contains("error 429")
+        || lower.contains("code 429")
+    {
+        return FailureKind::RateLimited;
+    }
+    if lower.contains("not found")
+        || message.contains("没有找到")
+        || message.contains("見つかりません")
+        || lower.contains("not signed in")
+        || lower.contains("not logged in")
+        || message.contains("还没有登录")
+        || message.contains("ログインしていません")
+        || lower.contains("please run /login")
+        || lower.contains("authentication")
+        || lower.contains("unauthorized")
+        || lower.contains("invalid api key")
+        || (lower.contains("api key") && (lower.contains("invalid") || lower.contains("missing") || lower.contains("expired")))
+    {
+        return FailureKind::Unavailable;
+    }
+    if lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("overloaded")
+        || lower.contains("service unavailable")
+        || lower.contains("capacity")
+        || lower.contains("connection")
+        || lower.contains("dns")
+        || lower.contains("reset by peer")
+        || lower.contains("broken pipe")
+        || lower.contains("http 502")
+        || lower.contains("http 503")
+        || lower.contains("http 504")
+    {
+        return FailureKind::Transient;
+    }
+    FailureKind::Other
+}
+
+/// 从限流 / 额度报错里提取等待时长，如 "Resets in 22m50s."、"Resets in 167h32m55s."、"retry after 45s"
+fn parse_reset_duration(msg: &str) -> Option<Duration> {
+    let lower = msg.to_lowercase();
+    let rest = ["resets in ", "retry after ", "retry-after:", "try again in "]
+        .iter()
+        .find_map(|prefix| lower.find(prefix).map(|i| &lower[i + prefix.len()..]))?
+        .trim_start();
+    let bytes = rest.as_bytes();
+    let mut i = 0;
+    let mut total: u64 = 0;
+    let mut matched = false;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let num_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == num_start {
+            break;
+        }
+        let n: u64 = rest[num_start..i].parse().ok()?;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let unit_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+            i += 1;
+        }
+        let mult = match &rest[unit_start..i] {
+            "d" | "day" | "days" => 86_400,
+            "h" | "hr" | "hrs" | "hour" | "hours" => 3_600,
+            "m" | "min" | "mins" | "minute" | "minutes" => 60,
+            "s" | "sec" | "secs" | "second" | "seconds" | "" => 1,
+            _ => break,
+        };
+        total = total.saturating_add(n.saturating_mul(mult));
+        matched = true;
+        if unit_start == i {
+            break;
+        }
+    }
+    (matched && total > 0).then(|| Duration::from_secs(total))
+}
+
+fn cooldown_duration(err: &CallError) -> Duration {
+    match err.kind {
+        FailureKind::RateLimited => err
+            .retry_after
+            .or_else(|| parse_reset_duration(&err.message))
+            .map(|d| d.clamp(RATE_LIMIT_MIN_COOLDOWN, RATE_LIMIT_MAX_COOLDOWN))
+            .unwrap_or(RATE_LIMIT_COOLDOWN),
+        FailureKind::Unavailable => UNAVAILABLE_COOLDOWN,
+        FailureKind::Transient => TRANSIENT_COOLDOWN,
+        FailureKind::Other => OTHER_COOLDOWN,
+    }
 }
 
 /// 关闭思考的 API 参数，按兼容性从多到少逐级尝试：
@@ -246,10 +502,14 @@ fn apply_no_think(body: &mut Value, level: usize) {
 }
 
 impl<'a> Api<'a> {
-    fn from(cfg: &'a Config) -> Result<Self, String> {
+    fn from(cfg: &'a Config) -> Result<Self, CallError> {
         let base = cfg.polish_api.trim().trim_end_matches('/');
         if base.is_empty() {
-            return Err(crate::i18n::tr("未配置 LLM API（在设置中填写 API 地址）", "LLM API is not configured (set the API base in Settings)", "LLM API が設定されていません（設定で API のアドレスを入力してください）").into());
+            return Err(CallError {
+                kind: FailureKind::Unavailable,
+                message: crate::i18n::tr("未配置 LLM API（在设置中填写 API 地址）", "LLM API is not configured (set the API base in Settings)", "LLM API が設定されていません（設定で API のアドレスを入力してください）").into(),
+                retry_after: None,
+            });
         }
         Ok(Self { base, key: cfg.polish_api_key.trim(), model: cfg.polish_model.trim(), no_think: cfg.polish_no_think })
     }
@@ -258,18 +518,24 @@ impl<'a> Api<'a> {
         let client = reqwest::blocking::Client::builder()
             .timeout(Duration::from_secs(120))
             .build()
-            .map_err(|e| HttpError { status: None, message: e.to_string() })?;
+            .map_err(|e| HttpError { status: None, message: e.to_string(), retry_after: None })?;
         let mut req = client.post(format!("{}{path}", self.base)).json(payload);
         if !self.key.is_empty() {
             req = req.bearer_auth(self.key);
         }
-        let resp = req.send().map_err(|e| HttpError { status: None, message: e.to_string() })?;
+        let resp = req.send().map_err(|e| HttpError { status: None, message: e.to_string(), retry_after: None })?;
         let status = resp.status();
         if !status.is_success() {
+            let retry_after = resp
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .map(Duration::from_secs);
             let body: String = resp.text().unwrap_or_default().chars().take(300).collect();
-            return Err(HttpError { status: Some(status.as_u16()), message: format!("HTTP {status}: {body}") });
+            return Err(HttpError { status: Some(status.as_u16()), message: format!("HTTP {status}: {body}"), retry_after });
         }
-        resp.json::<Value>().map_err(|e| HttpError { status: None, message: e.to_string() })
+        resp.json::<Value>().map_err(|e| HttpError { status: None, message: e.to_string(), retry_after: None })
     }
 
     /// 标准 chat 接口；no_think 时附带关闭思考的参数（见 NO_THINK_LEVELS）。
@@ -278,7 +544,7 @@ impl<'a> Api<'a> {
     /// system：附加的说明（输出风格），作为 system 消息发送，不影响用户自定义的提示词。
     /// 可附一张屏幕截图（见 screen.rs）：截图和 SCREEN_PROMPT 一起放进 user 消息。
     /// 模型不支持图片（请求被拒）时去掉截图重试，并记住这个模型，之后不再发
-    fn call_with_screen(&self, system: Option<&str>, prompt: &str, screen: Option<&Shot>) -> Result<String, String> {
+    fn call_with_screen(&self, system: Option<&str>, prompt: &str, screen: Option<&Shot>) -> Result<String, CallError> {
         let cache_key = format!("{}|{}", self.base, self.model);
         let screen = screen.filter(|_| !NO_IMAGES.lock().unwrap().as_ref().is_some_and(|s| s.contains(&cache_key)));
         let image_tokens = if screen.is_some() { IMAGE_TOKENS } else { 0 };
@@ -336,49 +602,183 @@ impl<'a> Api<'a> {
                     with_image = screen.is_some();
                     dropped_at = None;
                 }
-                Err(e) => return Err(e.message),
+                Err(e) => {
+                    let kind = classify_error(e.status, &e.message);
+                    return Err(CallError { kind, message: e.message, retry_after: e.retry_after });
+                }
             }
         };
         let choice = &result["choices"][0];
         let content = strip_think(choice["message"]["content"].as_str().unwrap_or(""));
         if content.is_empty() {
-            return Err(crate::trf!(
-                "LLM 返回为空（finish_reason={}，可能思考耗尽了 token 额度）",
-                "The LLM returned nothing (finish_reason={}; thinking may have used up the token budget)",
-                "LLM から空の応答が返されました（finish_reason={}。思考でトークンの上限を使い切った可能性があります）",
-                choice["finish_reason"]
-            ));
+            return Err(CallError {
+                kind: FailureKind::Other,
+                message: crate::trf!(
+                    "LLM 返回为空（finish_reason={}，可能思考耗尽了 token 额度）",
+                    "The LLM returned nothing (finish_reason={}; thinking may have used up the token budget)",
+                    "LLM から空の応答が返されました（finish_reason={}。思考でトークンの上限を使い切った可能性があります）",
+                    choice["finish_reason"]
+                ),
+                retry_after: None,
+            });
         }
         Ok(content)
     }
 }
 
-/// 向 LLM 发一次请求，返回它输出的文字。按设置走 OpenAI 格式 API，或本机的命令行工具（见 cli.rs）。
-/// system：附加的说明（输出风格）；screen：屏幕上下文的截图
-fn ask(cfg: &Config, system: Option<&str>, prompt: &str, screen: Option<&Shot>) -> Result<String, String> {
-    match crate::cli::Tool::of(cfg) {
+fn ask_source(source: LlmSource, cfg: &Config, system: Option<&str>, prompt: &str, screen: Option<&Shot>) -> Result<String, CallError> {
+    match source.cli_tool() {
         Some(tool) => {
             let screen = screen.filter(|_| tool.takes_images());
             let prompt = if screen.is_some() { format!("{prompt}\n\n{SCREEN_PROMPT}") } else { prompt.to_string() };
-            crate::cli::ask(tool, system, &prompt, screen, cfg).map(|out| strip_think(&out))
+            crate::cli::ask(tool, system, &prompt, screen, cfg).map(|out| strip_think(&out)).map_err(|message| CallError {
+                kind: classify_error(None, &message),
+                message,
+                retry_after: None,
+            })
         }
         None => Api::from(cfg)?.call_with_screen(system, prompt, screen),
     }
 }
 
-/// 评测用的配置：本机的配置，EVAL_LLM（api / claude / codex）和 EVAL_MODEL 可以临时换调用方式和模型
+/// 按优先顺序依次尝试多条路线：
+/// 1. 优先尝试未处于冷却中的路线；
+/// 2. 某路线失败时按原因记录冷却时间（仅在配置了多条路线时），自动切到下一条；
+/// 3. 若所有未冷却路线都失败，对冷却已超过 REPROBE_AFTER 的路线按最早失败的顺序兜底再试一次；
+/// 4. 若所有路线都在冷却中，仍按原优先顺序逐条尝试，绝不因冷却状态直接放弃。
+fn ask_with_runner(
+    routes: &[LlmSource],
+    clock: impl Fn() -> Instant,
+    cooldowns: &Mutex<Option<HashMap<LlmSource, CooldownEntry>>>,
+    is_canceled: impl Fn() -> bool,
+    mut run: impl FnMut(LlmSource) -> Result<String, CallError>,
+) -> (Result<String, String>, Option<FallbackNotice>) {
+    if routes.is_empty() {
+        return (
+            Err(crate::i18n::tr(
+                "未配置可用的 LLM 调用方式（请在设置的「LLM 润色与修订」中启用并配置）",
+                "No LLM route is configured (enable and set one up under Settings → LLM polishing & editing)",
+                "使える LLM の呼び出し方法が設定されていません（設定の「LLM による整形と修正」で有効にして設定してください）",
+            )
+            .into()),
+            None,
+        );
+    }
+
+    let now = clock();
+    let (ready, mut cooled): (Vec<LlmSource>, Vec<(LlmSource, Instant)>) = {
+        let mut guard = cooldowns.lock().unwrap();
+        let map = guard.get_or_insert_with(HashMap::new);
+        map.retain(|_, e| e.until > now);
+        let mut ready = Vec::new();
+        let mut cooled = Vec::new();
+        for &src in routes {
+            if let Some(entry) = map.get(&src) {
+                cooled.push((src, entry.failed_at));
+            } else {
+                ready.push(src);
+            }
+        }
+        (ready, cooled)
+    };
+
+    let plan: Vec<LlmSource> = if ready.is_empty() {
+        routes.to_vec()
+    } else {
+        cooled.sort_by_key(|&(_, failed_at)| failed_at);
+        let reprobe = cooled.into_iter().filter(|&(_, failed_at)| now.saturating_duration_since(failed_at) >= REPROBE_AFTER).map(|(src, _)| src);
+        ready.into_iter().chain(reprobe).collect()
+    };
+
+    let primary = routes[0];
+    let mut failures: Vec<(LlmSource, CallError)> = Vec::new();
+    for (idx, src) in plan.into_iter().enumerate() {
+        if idx > 0 && is_canceled() {
+            return (Err("canceled".into()), None);
+        }
+        match run(src) {
+            Ok(out) => {
+                if let Some(map) = cooldowns.lock().unwrap().as_mut() {
+                    if map.remove(&src).is_some() {
+                        log::info!("LLM route {} recovered", src.id());
+                    }
+                }
+                let fallback = if src != primary {
+                    let from = failures.first().map(|(s, _)| *s).unwrap_or(primary);
+                    if !failures.is_empty() {
+                        log::info!("LLM fallback succeeded: {} -> {}", from.id(), src.id());
+                    } else {
+                        log::info!("LLM using fallback route {} ({} is in cooldown)", src.id(), primary.id());
+                    }
+                    Some(FallbackNotice { from, to: src })
+                } else {
+                    None
+                };
+                return (Ok(out), fallback);
+            }
+            Err(err) => {
+                log::warn!("LLM route {} failed ({:?}): {}", src.id(), err.kind, err.message);
+                if routes.len() > 1 {
+                    let dur = cooldown_duration(&err);
+                    let mut guard = cooldowns.lock().unwrap();
+                    let map = guard.get_or_insert_with(HashMap::new);
+                    let failed_at = clock();
+                    map.insert(src, CooldownEntry { failed_at, until: failed_at + dur, reason: err.message.chars().take(160).collect() });
+                    log::info!("LLM route {} paused for {}s", src.id(), dur.as_secs());
+                }
+                failures.push((src, err));
+            }
+        }
+    }
+
+    let summary = if failures.len() == 1 {
+        failures[0].1.message.clone()
+    } else {
+        failures
+            .iter()
+            .map(|(src, err)| match src {
+                LlmSource::Api => format!("{}: {}", src.display_name(), err.message),
+                _ => err.message.clone(),
+            })
+            .collect::<Vec<_>>()
+            .join(" ; ")
+    };
+    (Err(summary), None)
+}
+
+/// 向 LLM 发一次请求，返回它输出的文字。按设置的优先顺序依次尝试，前一条受限或失败时自动切换下一条。
+/// system：附加的说明（输出风格）；screen：屏幕上下文的截图
+fn ask(cfg: &Config, system: Option<&str>, prompt: &str, screen: Option<&Shot>) -> Result<String, String> {
+    LAST_FALLBACK.with(|c| c.set(None));
+    let routes = cfg.runnable_llm_sources();
+    let cancel_at_start = CANCEL_SEQ.load(Ordering::Relaxed);
+    let (result, fallback) = ask_with_runner(
+        &routes,
+        Instant::now,
+        &COOLDOWNS,
+        || CANCEL_SEQ.load(Ordering::Relaxed) != cancel_at_start,
+        |src| ask_source(src, cfg, system, prompt, screen),
+    );
+    if result.is_ok() {
+        LAST_FALLBACK.with(|c| c.set(Some(fallback)));
+    }
+    result
+}
+
+/// 评测用的配置：本机的配置，EVAL_LLM（api / claude / codex / antigravity，可逗号分隔）和 EVAL_MODEL 可以临时换调用方式和模型
 #[cfg(test)]
 pub fn eval_config() -> Config {
     let mut cfg = Config::load();
     if let Ok(source) = std::env::var("EVAL_LLM") {
-        cfg.llm_source = source;
+        cfg.llm_sources = source.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+        cfg.normalize_llm_sources();
     }
     if let Ok(model) = std::env::var("EVAL_MODEL") {
-        match cfg.llm_source.as_str() {
-            "claude" => cfg.claude_model = model,
-            "codex" => cfg.codex_model = model,
-            "antigravity" => cfg.antigravity_model = model,
-            _ => cfg.polish_model = model,
+        match cfg.llm_sources().first().copied().unwrap_or(LlmSource::Api) {
+            LlmSource::Claude => cfg.claude_model = model,
+            LlmSource::Codex => cfg.codex_model = model,
+            LlmSource::Antigravity => cfg.antigravity_model = model,
+            LlmSource::Api => cfg.polish_model = model,
         }
     }
     cfg
@@ -387,11 +787,20 @@ pub fn eval_config() -> Config {
 /// 现在用的是哪个 LLM（评测时打印）
 #[cfg(test)]
 pub fn describe(cfg: &Config) -> String {
-    match cfg.llm_source.as_str() {
-        "claude" => format!("Claude Code, model {:?}", cfg.claude_model),
-        "codex" => format!("Codex, model {:?}", cfg.codex_model),
-        "antigravity" => format!("Antigravity, model {:?}", cfg.antigravity_model),
-        _ => format!("API, model {}", cfg.polish_model),
+    let parts: Vec<String> = cfg
+        .runnable_llm_sources()
+        .into_iter()
+        .map(|s| match s {
+            LlmSource::Claude => format!("Claude Code, model {:?}", cfg.claude_model),
+            LlmSource::Codex => format!("Codex, model {:?}", cfg.codex_model),
+            LlmSource::Antigravity => format!("Antigravity, model {:?}", cfg.antigravity_model),
+            LlmSource::Api => format!("API, model {}", cfg.polish_model),
+        })
+        .collect();
+    if parts.is_empty() {
+        "no LLM configured".into()
+    } else {
+        parts.join(" -> ")
     }
 }
 
@@ -856,5 +1265,130 @@ NOTE:"), "{p}");
         assert_eq!(fit_spacing("Thanks", "Hello,", ""), " Thanks");
         assert_eq!(fit_spacing("地点在三楼", "开会，", "请准时"), "地点在三楼");
         assert_eq!(fit_spacing("API", "调用", "接口"), "API");
+    }
+
+    #[test]
+    fn classifies_errors_and_parses_reset_durations() {
+        assert_eq!(
+            classify_error(None, "Claude Code: You've hit your 5-hour limit · resets 1am (Asia/Tokyo) · out of usage credits"),
+            FailureKind::RateLimited
+        );
+        assert_eq!(
+            classify_error(None, "Antigravity: Individual quota reached. Please upgrade your subscription. Resets in 22m50s."),
+            FailureKind::RateLimited
+        );
+        assert_eq!(classify_error(Some(429), "HTTP 429: too many requests"), FailureKind::RateLimited);
+        assert_eq!(classify_error(Some(401), "HTTP 401: invalid key"), FailureKind::Unavailable);
+        assert_eq!(classify_error(None, "没有找到 codex 命令：请先安装 Codex 并登录"), FailureKind::Unavailable);
+        assert_eq!(classify_error(None, "Claude Code: Invalid API key · Please run /login"), FailureKind::Unavailable);
+        assert_eq!(classify_error(None, "Antigravity timed out"), FailureKind::Transient);
+        assert_eq!(classify_error(Some(503), "HTTP 503: overloaded"), FailureKind::Transient);
+        assert_eq!(classify_error(None, "Codex: image input is not supported"), FailureKind::Other);
+
+        assert_eq!(parse_reset_duration("Resets in 22m50s."), Some(Duration::from_secs(22 * 60 + 50)));
+        assert_eq!(parse_reset_duration("Resets in 167h32m55s."), Some(Duration::from_secs(167 * 3600 + 32 * 60 + 55)));
+        assert_eq!(parse_reset_duration("Please retry after 45s"), Some(Duration::from_secs(45)));
+        assert_eq!(parse_reset_duration("resets 1am (Asia/Tokyo)"), None);
+
+        // 超长的重置时间截断到 15 分钟上限，较短的按解析值（不短于 30 秒）
+        let long = CallError { kind: FailureKind::RateLimited, message: "Resets in 167h32m55s.".into(), retry_after: None };
+        assert_eq!(cooldown_duration(&long), RATE_LIMIT_MAX_COOLDOWN);
+        let short = CallError { kind: FailureKind::RateLimited, message: "Resets in 2m30s.".into(), retry_after: None };
+        assert_eq!(cooldown_duration(&short), Duration::from_secs(150));
+        let tiny = CallError { kind: FailureKind::RateLimited, message: "Retry after 5s".into(), retry_after: None };
+        assert_eq!(cooldown_duration(&tiny), RATE_LIMIT_MIN_COOLDOWN);
+    }
+
+    #[test]
+    fn falls_back_with_cooldown_and_recovery() {
+        let routes = [LlmSource::Claude, LlmSource::Codex, LlmSource::Api];
+        let cooldowns = Mutex::new(None);
+        let t0 = Instant::now();
+
+        // 第 1 次：Claude 额度用完 -> 自动切到 Codex 成功，并给 Claude 记冷却
+        let mut tried = Vec::new();
+        let (res, fb) = ask_with_runner(&routes, || t0, &cooldowns, || false, |src| {
+            tried.push(src);
+            match src {
+                LlmSource::Claude => Err(CallError { kind: FailureKind::RateLimited, message: "Claude Code: 5-hour limit".into(), retry_after: None }),
+                LlmSource::Codex => Ok("polished by codex".into()),
+                _ => unreachable!(),
+            }
+        });
+        assert_eq!(res.unwrap(), "polished by codex");
+        assert_eq!(tried, [LlmSource::Claude, LlmSource::Codex]);
+        assert_eq!(fb, Some(FallbackNotice { from: LlmSource::Claude, to: LlmSource::Codex }));
+
+        // 第 2 次（1 分钟后）：Claude 仍在冷却，直接跳过，不白等 Claude
+        let mut tried = Vec::new();
+        let (res, fb) = ask_with_runner(&routes, || t0 + Duration::from_secs(60), &cooldowns, || false, |src| {
+            tried.push(src);
+            assert_eq!(src, LlmSource::Codex);
+            Ok("fast codex".into())
+        });
+        assert_eq!(res.unwrap(), "fast codex");
+        assert_eq!(tried, [LlmSource::Codex]);
+        assert_eq!(fb, Some(FallbackNotice { from: LlmSource::Claude, to: LlmSource::Codex }));
+
+        // 第 3 次（2 分钟后）：Codex 也挂了，API 也挂了 -> 距离 Claude 失败已超 60s，会兜底探测一次 Claude 并成功恢复！
+        let mut tried = Vec::new();
+        let (res, fb) = ask_with_runner(&routes, || t0 + Duration::from_secs(120), &cooldowns, || false, |src| {
+            tried.push(src);
+            match src {
+                LlmSource::Claude => Ok("claude recovered".into()),
+                _ => Err(CallError { kind: FailureKind::Transient, message: format!("{src:?}: timeout"), retry_after: None }),
+            }
+        });
+        assert_eq!(res.unwrap(), "claude recovered");
+        assert_eq!(tried, [LlmSource::Codex, LlmSource::Api, LlmSource::Claude]);
+        assert_eq!(fb, None);
+        // Claude 已清出冷却，下次优先走 Claude
+        let mut tried = Vec::new();
+        let (res, fb) = ask_with_runner(&routes, || t0 + Duration::from_secs(125), &cooldowns, || false, |src| {
+            tried.push(src);
+            Ok("back on claude".into())
+        });
+        assert_eq!(res.unwrap(), "back on claude");
+        assert_eq!(tried, [LlmSource::Claude]);
+        assert_eq!(fb, None);
+    }
+
+    #[test]
+    fn tries_all_routes_even_when_all_are_in_cooldown() {
+        let routes = [LlmSource::Claude, LlmSource::Api];
+        let cooldowns = Mutex::new(None);
+        let t0 = Instant::now();
+
+        // 两条都失败 -> 都进入冷却
+        let (res, _) = ask_with_runner(&routes, || t0, &cooldowns, || false, |src| {
+            Err(CallError { kind: FailureKind::RateLimited, message: format!("{src:?}: 429"), retry_after: None })
+        });
+        assert!(res.is_err());
+
+        // 10 秒后所有路线都在冷却中：仍然按优先顺序尝试，不会拒绝调用
+        let mut tried = Vec::new();
+        let (res, fb) = ask_with_runner(&routes, || t0 + Duration::from_secs(10), &cooldowns, || false, |src| {
+            tried.push(src);
+            if src == LlmSource::Api { Ok("api ok".into()) } else { Err(CallError { kind: FailureKind::RateLimited, message: "still 429".into(), retry_after: None }) }
+        });
+        assert_eq!(res.unwrap(), "api ok");
+        assert_eq!(tried, [LlmSource::Claude, LlmSource::Api]);
+        assert_eq!(fb, Some(FallbackNotice { from: LlmSource::Claude, to: LlmSource::Api }));
+    }
+
+    #[test]
+    fn stops_fallback_when_canceled() {
+        let routes = [LlmSource::Claude, LlmSource::Codex];
+        let cooldowns = Mutex::new(None);
+        let t0 = Instant::now();
+        let canceled = std::cell::Cell::new(false);
+        let mut tried = Vec::new();
+        let (res, _) = ask_with_runner(&routes, || t0, &cooldowns, || canceled.get(), |src| {
+            tried.push(src);
+            canceled.set(true);
+            Err(CallError { kind: FailureKind::Transient, message: "timed out".into(), retry_after: None })
+        });
+        assert_eq!(res.unwrap_err(), "canceled");
+        assert_eq!(tried, [LlmSource::Claude]);
     }
 }

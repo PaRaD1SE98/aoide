@@ -2,7 +2,7 @@
 
 use crate::audio::{Recorder, SAMPLE_RATE};
 use crate::sound::{self, Cue};
-use crate::config::Config;
+use crate::config::{Config, LlmSource};
 use crate::hotkeys::{self, HotkeyEvent};
 use crate::transcriber::Transcriber;
 use crate::tray::{self, TrayState};
@@ -91,6 +91,8 @@ pub struct Controller {
     in_flight: AtomicUsize,
     /// 连着的几次短语音：(出结果的时间, 识别结果)，最近的在最后（见 earlier_attempts）
     recent_short: Mutex<Vec<(Instant, String)>>,
+    /// 最近一次提示过的 LLM 备用路线切换（同一条备用路线持续生效时不重复弹窗，恢复主路线后清空）
+    last_fallback: Mutex<Option<llm::FallbackNotice>>,
 }
 
 impl Controller {
@@ -104,6 +106,7 @@ impl Controller {
             epoch: AtomicU64::new(0),
             in_flight: AtomicUsize::new(0),
             recent_short: Mutex::default(),
+            last_fallback: Mutex::default(),
         })
     }
 
@@ -123,6 +126,7 @@ impl Controller {
             return;
         }
         self.epoch.fetch_add(1, Ordering::SeqCst);
+        llm::cancel_pending();
         {
             let mut s = self.rec.lock().unwrap();
             if s.recording {
@@ -194,6 +198,26 @@ impl Controller {
             "LLM の呼び出しに失敗したため、整形していないテキストを出力しました: {}",
             error
         ));
+    }
+
+    /// 自动切到备用 LLM 路线并成功时温和提示一次（不播出错音）；一直使用同一条备用路线时不重复提示，恢复首选后重置
+    fn notify_llm_fallback(&self) {
+        let Some(current) = llm::take_last_fallback() else {
+            return;
+        };
+        let mut last = self.last_fallback.lock().unwrap();
+        if *last == current {
+            return;
+        }
+        *last = current;
+        drop(last);
+        if let Some(fb) = current {
+            self.notify(&fb.message());
+        }
+    }
+
+    pub fn reset_fallback_notice(&self) {
+        *self.last_fallback.lock().unwrap() = None;
     }
 
     fn set_tray(&self, state: TrayState) {
@@ -333,6 +357,31 @@ impl Controller {
                 }
             });
         }
+        if old.polish_no_think != new.polish_no_think {
+            llm::clear_cooldowns();
+        } else {
+            if old.claude_model != new.claude_model {
+                llm::clear_cooldown(LlmSource::Claude);
+            }
+            if old.codex_model != new.codex_model {
+                llm::clear_cooldown(LlmSource::Codex);
+            }
+            if old.antigravity_model != new.antigravity_model {
+                llm::clear_cooldown(LlmSource::Antigravity);
+            }
+            if (&old.polish_api, &old.polish_api_key, &old.polish_model) != (&new.polish_api, &new.polish_api_key, &new.polish_model) {
+                llm::clear_cooldown(LlmSource::Api);
+            }
+            let old_sources = old.llm_sources();
+            for src in new.llm_sources() {
+                if !old_sources.contains(&src) {
+                    llm::clear_cooldown(src);
+                }
+            }
+        }
+        if old.llm_sources != new.llm_sources {
+            self.reset_fallback_notice();
+        }
         if (&old.speech_source, &old.model, &old.model_dir, &old.device) != (&new.speech_source, &new.model, &new.model_dir, &new.device) {
             self.transcriber.reset();
             self.preload_model();
@@ -461,6 +510,7 @@ impl Controller {
                 if task.canceled() {
                     return;
                 }
+                self.notify_llm_fallback();
                 // 给用到的词条加分；LLM 判断过的误识别写法，记下这次改没改（见 vocab::record）
                 vocab::record(&found, &text, &judged);
                 let pasted = self.output_text(&text);
@@ -495,6 +545,7 @@ impl Controller {
                     if task.canceled() {
                         return;
                     }
+                    self.notify_llm_fallback();
                     log::info!("Translated into {language}: {t}");
                     view.pasted = self.paste_translation(&t);
                     view.translation = t;
@@ -558,6 +609,7 @@ impl Controller {
         let found = self.find_terms(original, &cfg);
         let new = llm::translate_text(original, language, &found.terms, None, &cfg)
             .map_err(|e| trf!("翻译失败：{e}", "Translation failed: {e}", "翻訳に失敗しました: {e}"))?;
+        self.notify_llm_fallback();
         if new.trim().is_empty() {
             return Err(tr("LLM 没有返回译文", "The LLM returned no translation", "LLM から訳文が返されませんでした").into());
         }
@@ -831,6 +883,7 @@ impl Controller {
             if canceled() {
                 return Ok(());
             }
+            self.notify_llm_fallback();
             if revised.is_empty() || revised == selected {
                 self.notify_error(tr("未检测到修改意见", "No edit instruction detected", "修正の指示が聞き取れませんでした"));
                 return Ok(());

@@ -114,15 +114,15 @@ Aoide 使用 OpenAI 的语音识别格式（`POST {API 地址}/audio/transcripti
 
 ### 配置 LLM（润色 / 语音修订）
 
-有两种调用方式，在设置的 **调用方式** 里选：任意 OpenAI 格式的 API，或者本机的命令行工具（见下文）。用 API 时本地或远程均可，在设置中填写：
+在设置的 **调用方式与优先顺序** 里，可以启用一种或多种调用方式并排好先后顺序：任意 OpenAI 格式的 API，或者本机的命令行工具（见下文）。Aoide 按从上到下的顺序尝试；前一个额度受限、超时或出错时，会自动切换到下一个并暂时跳过刚失败的路线，避免每次口述都重复等待。用 API 时本地或远程均可，展开对应条目填写：
 
 - *API 地址* —— 如 `https://api.openai.com/v1`
 - *API Key* —— 服务端不需要时留空
 - *模型名*
 
-**不用 API，用订阅额度。** 如果本机装了 [Claude Code](https://claude.com/claude-code) 或 [Codex](https://developers.openai.com/codex/cli) 并已登录，可以把 **调用方式** 改成 *Claude Code* 或 *Codex*。Aoide 每次请求会运行对应的命令行工具（`claude` / `codex`），关掉工具、钩子和会话记录，思考强度调到最低，用的是订阅额度，不另外按 token 计费。代价是比 API 慢：Claude Code 每次大约一两秒，Codex 每次几秒。Claude Code 默认用 `sonnet`（调低思考后和 `haiku` 一样快，更准），也可以改成别的；Codex 的模型名留空就用它的默认模型。
+**不用 API，用订阅额度。** 如果本机装了 [Claude Code](https://claude.com/claude-code) 或 [Codex](https://developers.openai.com/codex/cli) 并已登录，可以在 **调用方式与优先顺序** 里启用 *Claude Code* 或 *Codex* 并移到前面。Aoide 每次请求会运行对应的命令行工具（`claude` / `codex`），关掉工具、钩子和会话记录，思考强度调到最低，用的是订阅额度，不另外按 token 计费。代价是比 API 慢：Claude Code 每次大约一两秒，Codex 每次几秒。Claude Code 默认用 `sonnet`（调低思考后和 `haiku` 一样快，更准），也可以改成别的；Codex 的模型名留空就用它的默认模型。
 
-也可以选 *Antigravity*（[Antigravity CLI](https://antigravity.google/docs/cli/install)，命令 `agy`，先在终端里运行一次并登录）。它每次请求要几秒，不支持屏幕上下文，而且每次请求自带一大段工具说明，消耗的额度比较多，额度小的账号很快会用完。
+也可以启用 *Antigravity*（[Antigravity CLI](https://antigravity.google/docs/cli/install)，命令 `agy`，先在终端里运行一次并登录）。它每次请求要几秒，不支持屏幕上下文，而且每次请求自带一大段工具说明，消耗的额度比较多，额度小的账号很快会用完。
 
 **「关闭思考」**（默认开启）通过 `reasoning_effort` 等标准 API 参数让推理模型跳过思考过程，可以明显降低延迟。不支持这些参数的服务会自动退回普通请求。
 
@@ -150,7 +150,7 @@ Aoide 使用 OpenAI 的语音识别格式（`POST {API 地址}/audio/transcripti
 | `builtin_mic_for_bluetooth` | `true` | 仅 macOS：默认麦克风是蓝牙耳机时改用电脑内置的麦克风录音。用耳机麦克风会让耳机切到通话模式，播放音质变差、结束后断音；没有内置麦克风时仍用耳机的 |
 | `device` | `gpu` | `gpu`（Vulkan；Apple 芯片的 Mac 上为 Metal，Intel Mac 上为 CPU）/ `cpu`。仅对 Whisper 生效，SenseVoice 固定使用 CPU |
 | `polish` | `true` | 是否启用 LLM 润色（没配置 LLM 时自动跳过） |
-| `llm_source` | `api` | LLM 的调用方式：`api`（OpenAI 格式 API）、`claude`（Claude Code 命令行）或 `codex`（Codex 命令行）或 `antigravity`（Antigravity 命令行） |
+| `llm_sources` | `["api"]` | LLM 调用方式的优先顺序，按从前到后依次尝试，失败或受限时自动切到下一个。可选值：`api`（OpenAI 格式 API）、`claude`（Claude Code 命令行）、`codex`（Codex 命令行）、`antigravity`（Antigravity 命令行）；旧配置中的 `llm_source` 会自动迁移 |
 | `claude_model` | `sonnet` | 传给 `claude --model` 的模型；留空用 Claude Code 的默认模型 |
 | `codex_model` | *（空）* | 传给 `codex --model` 的模型；留空用 Codex 的默认模型 |
 | `antigravity_model` | *（空）* | 传给 `agy --model` 的模型；留空用 Antigravity 的默认模型 |

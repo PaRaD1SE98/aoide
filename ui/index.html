@@ -359,86 +359,182 @@
             <label class="toggle"><input type="checkbox" data-key="polish"><span></span></label>
           </div>
         </div>
-        <div class="card">
-          <span class="ico">&#xE7F4;</span>
-          <div class="text">
-            <div class="title" data-i18n="llmSource.title">调用方式</div>
-            <div class="desc" id="llm-source-desc"></div>
+      </div>
+
+      <div class="section-head">
+        <div>
+          <h2 data-i18n="llmRoutes.title">调用方式与优先顺序</h2>
+          <p class="muted section-desc" data-i18n="llmRoutes.desc">按从上到下的顺序尝试；前一个额度受限、超时或出错时，自动切换到下一个</p>
+        </div>
+        <button class="btn icon-btn reset-btn" id="llm-routes-reset" data-reset-keys="llm_sources" data-i18n-title="btn.resetItem" title="恢复默认">&#xE7A7;</button>
+      </div>
+      <div class="group" id="llm-routes">
+        <div class="route-card" data-route="claude">
+          <div class="route-head">
+            <span class="route-rank"></span>
+            <div class="text">
+              <div class="title">
+                <span>Claude Code</span>
+                <span class="badge route-kind" data-i18n="llmRoute.cli">命令行</span>
+                <span class="badge route-summary" hidden></span>
+                <span class="badge route-warn" hidden></span>
+              </div>
+              <div class="desc route-desc"></div>
+              <div class="route-cooldown" hidden>
+                <span class="route-cooldown-text"></span>
+                <button class="btn route-resume" data-i18n="llmRoute.resume">立即恢复</button>
+              </div>
+            </div>
+            <div class="control">
+              <button class="btn icon-btn route-up" data-i18n-title="llmRoute.moveUp" title="上移">&#xE74A;</button>
+              <button class="btn icon-btn route-down" data-i18n-title="llmRoute.moveDown" title="下移">&#xE74B;</button>
+              <button class="btn icon-btn route-expand" data-i18n-title="llmRoute.configure" title="展开设置">&#xE70D;</button>
+              <label class="toggle"><input type="checkbox" class="route-enable"><span></span></label>
+            </div>
           </div>
-          <div class="control">
-            <select data-key="llm_source">
-              <optgroup label="命令行工具（订阅额度）" data-i18n-label="llmSource.groupCli">
-                <option value="claude">Claude Code</option>
-                <option value="codex">Codex</option>
-                <option value="antigravity">Antigravity</option>
-              </optgroup>
-              <optgroup label="模型 API（按 token 计费）" data-i18n-label="llmSource.groupApi">
-                <option value="api" data-i18n="llmSource.api">OpenAI 格式 API</option>
-              </optgroup>
-            </select>
+          <div class="route-body" hidden>
+            <div class="card sub route-field">
+              <div class="text">
+                <div class="title" data-i18n="llmModel.title">模型名</div>
+                <div class="desc" data-i18n="claudeModel.desc">留空用 Claude Code 的默认模型；也可以填 sonnet、haiku 等（传给 claude 的 --model）。sonnet 又快又准</div>
+              </div>
+              <div class="control wide">
+                <input type="text" data-key="claude_model" spellcheck="false">
+              </div>
+            </div>
           </div>
         </div>
-        <div class="card llm-claude">
-          <span class="ico">&#xE99A;</span>
-          <div class="text">
-            <div class="title" data-i18n="llmModel.title">模型名</div>
-            <div class="desc" data-i18n="claudeModel.desc">留空用 Claude Code 的默认模型；也可以填 sonnet、haiku 等（传给 claude 的 --model）。sonnet 又快又准</div>
+
+        <div class="route-card" data-route="codex">
+          <div class="route-head">
+            <span class="route-rank"></span>
+            <div class="text">
+              <div class="title">
+                <span>Codex</span>
+                <span class="badge route-kind" data-i18n="llmRoute.cli">命令行</span>
+                <span class="badge route-summary" hidden></span>
+                <span class="badge route-warn" hidden></span>
+              </div>
+              <div class="desc route-desc"></div>
+              <div class="route-cooldown" hidden>
+                <span class="route-cooldown-text"></span>
+                <button class="btn route-resume" data-i18n="llmRoute.resume">立即恢复</button>
+              </div>
+            </div>
+            <div class="control">
+              <button class="btn icon-btn route-up" data-i18n-title="llmRoute.moveUp" title="上移">&#xE74A;</button>
+              <button class="btn icon-btn route-down" data-i18n-title="llmRoute.moveDown" title="下移">&#xE74B;</button>
+              <button class="btn icon-btn route-expand" data-i18n-title="llmRoute.configure" title="展开设置">&#xE70D;</button>
+              <label class="toggle"><input type="checkbox" class="route-enable"><span></span></label>
+            </div>
           </div>
-          <div class="control wide">
-            <input type="text" data-key="claude_model" spellcheck="false">
-          </div>
-        </div>
-        <div class="card llm-codex">
-          <span class="ico">&#xE99A;</span>
-          <div class="text">
-            <div class="title" data-i18n="llmModel.title">模型名</div>
-            <div class="desc" data-i18n="codexModel.desc">留空用 Codex 的默认模型；也可以填模型名（传给 codex 的 --model）</div>
-          </div>
-          <div class="control wide">
-            <input type="text" data-key="codex_model" spellcheck="false">
-          </div>
-        </div>
-        <div class="card llm-antigravity">
-          <span class="ico">&#xE99A;</span>
-          <div class="text">
-            <div class="title" data-i18n="llmModel.title">模型名</div>
-            <div class="desc" data-i18n="antigravityModel.desc">留空用 Antigravity 的默认模型；也可以填模型名（传给 agy 的 --model，可用的见 agy models）</div>
-          </div>
-          <div class="control wide">
-            <input type="text" data-key="antigravity_model" spellcheck="false">
-          </div>
-        </div>
-        <div class="card llm-api">
-          <span class="ico">&#xE71B;</span>
-          <div class="text">
-            <div class="title" data-i18n="api.title">API 地址</div>
-            <div class="desc" data-i18n="api.desc">任意 OpenAI 格式接口，润色和语音修订都会用到</div>
-          </div>
-          <div class="control wide">
-            <input type="text" data-key="polish_api" placeholder="https://api.openai.com/v1" spellcheck="false">
+          <div class="route-body" hidden>
+            <div class="card sub route-field">
+              <div class="text">
+                <div class="title" data-i18n="llmModel.title">模型名</div>
+                <div class="desc" data-i18n="codexModel.desc">留空用 Codex 的默认模型；也可以填模型名（传给 codex 的 --model）</div>
+              </div>
+              <div class="control wide">
+                <input type="text" data-key="codex_model" spellcheck="false">
+              </div>
+            </div>
           </div>
         </div>
-        <div class="card llm-api">
-          <span class="ico">&#xE192;</span>
-          <div class="text">
-            <div class="title">API Key</div>
-            <div class="desc" data-i18n="apiKey.desc">服务端不需要时留空</div>
+
+        <div class="route-card" data-route="antigravity">
+          <div class="route-head">
+            <span class="route-rank"></span>
+            <div class="text">
+              <div class="title">
+                <span>Antigravity</span>
+                <span class="badge route-kind" data-i18n="llmRoute.cli">命令行</span>
+                <span class="badge route-summary" hidden></span>
+                <span class="badge route-warn" hidden></span>
+              </div>
+              <div class="desc route-desc"></div>
+              <div class="route-cooldown" hidden>
+                <span class="route-cooldown-text"></span>
+                <button class="btn route-resume" data-i18n="llmRoute.resume">立即恢复</button>
+              </div>
+            </div>
+            <div class="control">
+              <button class="btn icon-btn route-up" data-i18n-title="llmRoute.moveUp" title="上移">&#xE74A;</button>
+              <button class="btn icon-btn route-down" data-i18n-title="llmRoute.moveDown" title="下移">&#xE74B;</button>
+              <button class="btn icon-btn route-expand" data-i18n-title="llmRoute.configure" title="展开设置">&#xE70D;</button>
+              <label class="toggle"><input type="checkbox" class="route-enable"><span></span></label>
+            </div>
           </div>
-          <div class="control wide">
-            <input type="password" id="api-key" data-key="polish_api_key" spellcheck="false" autocomplete="off">
-            <button class="btn icon-btn reveal-btn" data-target="api-key" data-i18n-title="btn.reveal" title="显示 / 隐藏">&#xE7B3;</button>
+          <div class="route-body" hidden>
+            <div class="card sub route-field">
+              <div class="text">
+                <div class="title" data-i18n="llmModel.title">模型名</div>
+                <div class="desc" data-i18n="antigravityModel.desc">留空用 Antigravity 的默认模型；也可以填模型名（传给 agy 的 --model，可用的见 agy models）</div>
+              </div>
+              <div class="control wide">
+                <input type="text" data-key="antigravity_model" spellcheck="false">
+              </div>
+            </div>
           </div>
         </div>
-        <div class="card llm-api">
-          <span class="ico">&#xE99A;</span>
-          <div class="text">
-            <div class="title" data-i18n="llmModel.title">模型名</div>
-            <div class="desc" data-i18n="llmModel.desc">例如 gpt-4o-mini</div>
+
+        <div class="route-card" data-route="api">
+          <div class="route-head">
+            <span class="route-rank"></span>
+            <div class="text">
+              <div class="title">
+                <span data-i18n="llmSource.api">OpenAI 格式 API</span>
+                <span class="badge route-kind" data-i18n="llmRoute.api">API</span>
+                <span class="badge route-summary" hidden></span>
+                <span class="badge route-warn" hidden></span>
+              </div>
+              <div class="desc route-desc"></div>
+              <div class="route-cooldown" hidden>
+                <span class="route-cooldown-text"></span>
+                <button class="btn route-resume" data-i18n="llmRoute.resume">立即恢复</button>
+              </div>
+            </div>
+            <div class="control">
+              <button class="btn icon-btn route-up" data-i18n-title="llmRoute.moveUp" title="上移">&#xE74A;</button>
+              <button class="btn icon-btn route-down" data-i18n-title="llmRoute.moveDown" title="下移">&#xE74B;</button>
+              <button class="btn icon-btn route-expand" data-i18n-title="llmRoute.configure" title="展开设置">&#xE70D;</button>
+              <label class="toggle"><input type="checkbox" class="route-enable"><span></span></label>
+            </div>
           </div>
-          <div class="control wide">
-            <input type="text" data-key="polish_model" spellcheck="false">
+          <div class="route-body" hidden>
+            <div class="card sub route-field">
+              <div class="text">
+                <div class="title" data-i18n="api.title">API 地址</div>
+                <div class="desc" data-i18n="api.desc">任意 OpenAI 格式接口，润色和语音修订都会用到</div>
+              </div>
+              <div class="control wide">
+                <input type="text" data-key="polish_api" placeholder="https://api.openai.com/v1" spellcheck="false">
+              </div>
+            </div>
+            <div class="card sub route-field">
+              <div class="text">
+                <div class="title">API Key</div>
+                <div class="desc" data-i18n="apiKey.desc">服务端不需要时留空</div>
+              </div>
+              <div class="control wide">
+                <input type="password" id="api-key" data-key="polish_api_key" spellcheck="false" autocomplete="off">
+                <button class="btn icon-btn reveal-btn" data-target="api-key" data-i18n-title="btn.reveal" title="显示 / 隐藏">&#xE7B3;</button>
+              </div>
+            </div>
+            <div class="card sub route-field">
+              <div class="text">
+                <div class="title" data-i18n="llmModel.title">模型名</div>
+                <div class="desc" data-i18n="llmModel.desc">例如 gpt-4o-mini</div>
+              </div>
+              <div class="control wide">
+                <input type="text" data-key="polish_model" spellcheck="false">
+              </div>
+            </div>
           </div>
         </div>
+      </div>
+
+      <h2 data-i18n="llmOptions.title">润色与上下文</h2>
+      <div class="group">
         <div class="card">
           <span class="ico">&#xEC4A;</span>
           <div class="text">

@@ -114,15 +114,15 @@ Aoide は OpenAI の音声認識形式（`POST {API ベース URL}/audio/transcr
 
 ### LLM の設定（整形・音声で修正）
 
-LLM の呼び出し方は 2 通りあり、設定の **呼び出し方法** で選びます。OpenAI 互換の任意の API か、このコンピューターのコマンドラインツール（下記参照）です。API の場合はローカル・リモートを問わず使え、設定画面で次の項目を入力します。
+設定の **呼び出し方法と優先順位** で、LLM の呼び出し方法を 1 つ以上有効にし、優先順位を並べ替えられます。OpenAI 互換の任意の API か、このコンピューターのコマンドラインツール（下記参照）を使えます。Aoide は上から順に試し、利用枠の上限やタイムアウト、エラーが起きた場合は自動で次へ切り替え、失敗した経路を一時的にスキップします。API の場合はローカル・リモートを問わず使え、該当項目を開いて次を入力します。
 
 - *API ベース URL* — 例：`https://api.openai.com/v1`
 - *API Key* — サーバー側で不要な場合は空欄のままにします
 - *モデル名*
 
-**API を使わず、サブスクリプションの枠で。** [Claude Code](https://claude.com/claude-code) か [Codex](https://developers.openai.com/codex/cli) をインストールしてログイン済みなら、**呼び出し方法** を *Claude Code* または *Codex* にできます。Aoide はリクエストのたびにコマンドラインツール（`claude` / `codex`）を実行します。ツール、フック、セッション履歴は無効にし、思考の強さは最低にします。トークン課金ではなく、サブスクリプションの枠を使います。そのぶん API より遅く、Claude Code で 1 回あたり 1〜2 秒、Codex で数秒かかります。Claude Code は既定で `sonnet` を使います（思考を抑えると `haiku` と同じくらい速く、より正確です）。別のモデルにすることもできます。Codex はモデル名が空欄なら既定のモデルを使います。
+**API を使わず、サブスクリプションの枠で。** [Claude Code](https://claude.com/claude-code) か [Codex](https://developers.openai.com/codex/cli) をインストールしてログイン済みなら、**呼び出し方法と優先順位** で *Claude Code* または *Codex* を有効にして上位に置きます。Aoide はリクエストのたびにコマンドラインツール（`claude` / `codex`）を実行します。ツール、フック、セッション履歴は無効にし、思考の強さは最低にします。トークン課金ではなく、サブスクリプションの枠を使います。そのぶん API より遅く、Claude Code で 1 回あたり 1〜2 秒、Codex で数秒かかります。Claude Code は既定で `sonnet` を使います（思考を抑えると `haiku` と同じくらい速く、より正確です）。別のモデルにすることもできます。Codex はモデル名が空欄なら既定のモデルを使います。
 
-*Antigravity*（[Antigravity CLI](https://antigravity.google/docs/cli/install)、コマンドは `agy`。先にターミナルで一度実行してログインしてください）も選べます。1 回あたり数秒かかり、画面コンテキストには対応していません。また、リクエストごとに大きなツール説明が付くため枠の消費が多く、枠の小さいプランではすぐに使い切ります。
+*Antigravity*（[Antigravity CLI](https://antigravity.google/docs/cli/install)、コマンドは `agy`。先にターミナルで一度実行してログインしてください）も有効にできます。1 回あたり数秒かかり、画面コンテキストには対応していません。また、リクエストごとに大きなツール説明が付くため枠の消費が多く、枠の小さいプランではすぐに使い切ります。
 
 **思考を無効化**（既定でオン）は、`reasoning_effort` などの標準的な API パラメーターで推論モデルに思考の段階を省かせるもので、待ち時間を大幅に短くできます。これらのパラメーターに対応していないサーバーでは、自動で通常のリクエストに切り替わります。
 
@@ -150,7 +150,7 @@ LLM の呼び出し方は 2 通りあり、設定の **呼び出し方法** で�
 | `builtin_mic_for_bluetooth` | `true` | macOS のみ：既定のマイクが Bluetooth イヤホンのとき、Mac 内蔵のマイクで録音します。イヤホンのマイクを使うと通話モードに切り替わり、再生音質が落ちて終了後に音が途切れます。内蔵マイクがない場合はイヤホンのマイクを使います |
 | `device` | `gpu` | `gpu`（Vulkan。Apple シリコンの Mac では Metal、Intel Mac では CPU）/ `cpu`。Whisper のみ有効で、SenseVoice は常に CPU で動作します |
 | `polish` | `true` | LLM による整形を有効にする（LLM が未設定の場合はスキップ） |
-| `llm_source` | `api` | LLM の呼び出し方法：`api`（OpenAI 互換 API）、`claude`（Claude Code コマンドライン）、`codex`（Codex コマンドライン）、`antigravity`（Antigravity コマンドライン） |
+| `llm_sources` | `["api"]` | LLM の呼び出し方法の優先順位。上から順に試し、上限やエラー時は自動で次へ切り替えます。指定できる値：`api`（OpenAI 互換 API）、`claude`（Claude Code コマンドライン）、`codex`（Codex コマンドライン）、`antigravity`（Antigravity コマンドライン）。旧設定の `llm_source` は自動移行されます |
 | `claude_model` | `sonnet` | `claude --model` に渡すモデル。空なら Claude Code の既定のモデル |
 | `codex_model` | *（空）* | `codex --model` に渡すモデル。空なら Codex の既定のモデル |
 | `antigravity_model` | *（空）* | `agy --model` に渡すモデル。空なら Antigravity の既定のモデル |

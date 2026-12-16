@@ -51,9 +51,9 @@ impl Shot {
 /// 后台进行中的截图
 pub struct Pending(Option<mpsc::Receiver<Option<Shot>>>);
 
-/// 开启了屏幕上下文、配置了 LLM 时，在后台截取前台窗口
+/// 开启了屏幕上下文、且至少有一条可用 LLM 路线支持图片时，在后台截取前台窗口
 pub fn begin(cfg: &Config) -> Pending {
-    if !cfg.screen_context || !cfg.llm_ready() || crate::cli::Tool::of(cfg).is_some_and(|tool| !tool.takes_images()) {
+    if !cfg.screen_context || !cfg.llm_takes_images() {
         return Pending(None);
     }
     let (tx, rx) = mpsc::channel();
