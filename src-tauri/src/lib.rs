@@ -154,6 +154,8 @@ struct SettingsPayload {
     system_language: &'static str,
     /// 本机装了哪些能用来调用 LLM 的命令行工具（"claude"、"codex"、"antigravity"）
     cli_installed: Vec<&'static str>,
+    /// 当前仍在冷却中的 LLM 调用路线
+    llm_cooldowns: Vec<llm::CooldownInfo>,
     /// 各项设置的默认值（设置页「恢复默认」用）
     defaults: Config,
     /// 内置提示词（自定义为空时显示和使用）
@@ -177,6 +179,7 @@ fn get_settings(app: AppHandle, ctl: State<Arc<Controller>>) -> SettingsPayload 
         platform: std::env::consts::OS,
         system_language: i18n::system_language(),
         cli_installed: [("claude", cli::Tool::Claude), ("codex", cli::Tool::Codex), ("antigravity", cli::Tool::Antigravity)].into_iter().filter(|(_, tool)| cli::installed(*tool)).map(|(name, _)| name).collect(),
+        llm_cooldowns: llm::cooldowns(),
         defaults: Config::default(),
         default_style_prompt: llm::STYLE_PROMPT,
         default_polish_prompt: llm::POLISH_PROMPT,
@@ -192,12 +195,29 @@ fn list_models(model_dir: String) -> Vec<ModelEntry> {
 }
 
 #[tauri::command]
+fn get_llm_cooldowns() -> Vec<llm::CooldownInfo> {
+    llm::cooldowns()
+}
+
+#[tauri::command]
+fn clear_llm_cooldown(ctl: State<Arc<Controller>>, source: String) -> Vec<llm::CooldownInfo> {
+    if let Some(src) = config::LlmSource::parse(&source) {
+        llm::clear_cooldown(src);
+    } else {
+        llm::clear_cooldowns();
+    }
+    ctl.reset_fallback_notice();
+    llm::cooldowns()
+}
+
+#[tauri::command]
 fn save_settings(
     app: AppHandle,
     ctl: State<Arc<Controller>>,
-    config: Config,
+    mut config: Config,
     autostart: bool,
 ) -> Result<(), String> {
+    config.normalize_llm_sources();
     for hk in [&config.hotkey, &config.revise_hotkey, &config.revise_stop_hotkey, &config.cancel_hotkey, &config.translate_hotkey] {
         if keys::Hotkey::parse(hk).is_none() {
             return Err(trf!("无法识别的快捷键：{hk}", "Unrecognized hotkey: {hk}", "認識できないショートカットキーです: {hk}"));
@@ -499,6 +519,8 @@ pub fn run() {
         .manage(translate_card::TranslateState::default())
         .invoke_handler(tauri::generate_handler![
             get_settings,
+            get_llm_cooldowns,
+            clear_llm_cooldown,
             list_models,
             save_settings,
             capture_hotkey,

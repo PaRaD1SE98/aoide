@@ -114,13 +114,13 @@ Services with their own format (Deepgram, Azure, Gemini, ElevenLabs…) can be u
 
 ### LLM setup (polishing / voice edit)
 
-There are two ways to call the LLM, chosen under **How to call the LLM** in Settings: any OpenAI-compatible API, or a command line tool on this computer (see below). For an API, local or remote, fill in:
+Under **LLM routes & priority** in Settings, you can enable one or more ways to call the LLM and order them by priority: any OpenAI-compatible API, or command line tools on this computer (see below). Aoide tries them from top to bottom; if one hits a quota limit, times out or fails, it automatically falls back to the next route and temporarily skips the failing one so subsequent dictations don't stall. For an API, local or remote, expand its settings and fill in:
 
 - *API base* — e.g. `https://api.openai.com/v1`
 - *API Key* — leave empty if your server doesn't require one
 - *Model name*
 
-**Without an API, on your subscription.** If you have [Claude Code](https://claude.com/claude-code) or [Codex](https://developers.openai.com/codex/cli) installed and signed in, set **How to call the LLM** to *Claude Code* or *Codex*. Aoide then runs the command line tool (`claude` / `codex`) for each request, with tools, hooks and session history turned off and reasoning set to its lowest, so the work counts against your subscription instead of being billed per token. It is slower than an API: about a second or two per request with Claude Code, a few seconds with Codex. Claude Code uses `sonnet` unless you enter another model (at low reasoning it is as fast as `haiku`, and more accurate); Codex uses its own default model unless you enter one.
+**Without an API, on your subscription.** If you have [Claude Code](https://claude.com/claude-code) or [Codex](https://developers.openai.com/codex/cli) installed and signed in, enable *Claude Code* or *Codex* under **LLM routes & priority** and move it to the top. Aoide then runs the command line tool (`claude` / `codex`) for each request, with tools, hooks and session history turned off and reasoning set to its lowest, so the work counts against your subscription instead of being billed per token. It is slower than an API: about a second or two per request with Claude Code, a few seconds with Codex. Claude Code uses `sonnet` unless you enter another model (at low reasoning it is as fast as `haiku`, and more accurate); Codex uses its own default model unless you enter one.
 
 *Antigravity* ([Antigravity CLI](https://antigravity.google/docs/cli/install), the `agy` command; run it once in a terminal and sign in first) is also available. Each request takes a few seconds, screen context is not supported, and every request carries a large built-in tool description, so it uses a fair amount of quota and a small plan runs out quickly.
 
@@ -150,7 +150,7 @@ Settings are stored in `%APPDATA%\Aoide\config.json` (macOS: `~/Library/Applicat
 | `builtin_mic_for_bluetooth` | `true` | macOS only: when the default microphone is a Bluetooth headset, record with the Mac's built-in microphone instead. The headset's microphone switches it to call mode, so playback sounds worse and drops out afterwards. Without a built-in microphone, the headset's is used |
 | `device` | `gpu` | `gpu` (Vulkan; Metal on Apple silicon Macs, CPU on Intel Macs) / `cpu`. Whisper only; SenseVoice always runs on the CPU |
 | `polish` | `true` | Enable LLM polishing (skipped while no LLM is set up) |
-| `llm_source` | `api` | How to call the LLM: `api` (OpenAI-compatible API), `claude` (Claude Code command line tool) , `codex` (Codex command line tool) or `antigravity` (Antigravity command line tool) |
+| `llm_sources` | `["api"]` | LLM routes in priority order; if one hits a limit or fails, Aoide automatically falls back to the next. Values: `api` (OpenAI-compatible API), `claude` (Claude Code CLI), `codex` (Codex CLI), `antigravity` (Antigravity CLI). Legacy `llm_source` is migrated automatically |
 | `claude_model` | `sonnet` | Model passed to `claude --model`; empty uses Claude Code's default |
 | `codex_model` | *(empty)* | Model passed to `codex --model`; empty uses Codex's default |
 | `antigravity_model` | *(empty)* | Model passed to `agy --model`; empty uses Antigravity's default |

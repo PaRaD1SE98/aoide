@@ -41,16 +41,6 @@ pub enum Tool {
 }
 
 impl Tool {
-    /// 设置里选的是哪个命令行工具；选的是 API 时返回 None
-    pub fn of(cfg: &Config) -> Option<Tool> {
-        match cfg.llm_source.as_str() {
-            "claude" => Some(Tool::Claude),
-            "codex" => Some(Tool::Codex),
-            "antigravity" => Some(Tool::Antigravity),
-            _ => None,
-        }
-    }
-
     fn command(self) -> &'static str {
         match self {
             Tool::Claude => "claude",
@@ -130,8 +120,11 @@ pub fn ask(tool: Tool, system: Option<&str>, prompt: &str, screen: Option<&Shot>
     };
     let mut result = run(tool, &message, screen, cfg);
     if let (Err(e), Some(_)) = (&result, screen) {
-        log::info!("{} request with the screenshot failed, retrying without it: {e}", tool.name());
-        result = run(tool, &message, None, cfg);
+        // 额度用完、未登录、超时等与截图无关的错误不再白等一次重跑，直接把错误交给上层切换备用路线
+        if crate::llm::classify_error(None, e) == crate::llm::FailureKind::Other {
+            log::info!("{} request with the screenshot failed, retrying without it: {e}", tool.name());
+            result = run(tool, &message, None, cfg);
+        }
     }
     match &result {
         Ok(_) => log::info!("{} answered in {:?}", tool.name(), started.elapsed()),
@@ -163,9 +156,9 @@ fn antigravity_args(cfg: &Config) -> Vec<String> {
     args
 }
 
-/// 开始录音时调用：用的是 Antigravity 时先把进程起好。它启动要 3 秒左右，录音的时间正好用来等
+/// 开始录音时调用：当前首选路线是 Antigravity 时先把进程起好。它启动要 3 秒左右，录音的时间正好用来等
 pub fn warm(cfg: &Config) {
-    if Tool::of(cfg) != Some(Tool::Antigravity) {
+    if crate::llm::preferred_source(cfg) != Some(crate::config::LlmSource::Antigravity) {
         return;
     }
     let cfg = cfg.clone();
@@ -458,7 +451,7 @@ mod tests {
     #[ignore]
     fn antigravity_warm_real() {
         let mut cfg = Config::load();
-        cfg.llm_source = "antigravity".into();
+        cfg.llm_sources = vec!["antigravity".into()];
         let prompt = "Clean up this transcript and output only the text: 嗯那个明天下午三点开会然后记得带电脑";
         let timed = |label: &str| {
             let start = Instant::now();

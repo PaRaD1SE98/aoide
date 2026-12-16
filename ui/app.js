@@ -10,6 +10,15 @@ let models = [];
 let defaultModelDir = "";
 // 本机装了哪些能调用 LLM 的命令行工具（"claude"、"codex"、"antigravity"）
 let cliInstalled = [];
+// 当前仍在冷却中的 LLM 调用路线
+let llmCooldowns = [];
+const ALL_ROUTES = ["claude", "codex", "antigravity", "api"];
+const CLI_META = {
+  claude: { name: "Claude Code", cmd: "claude" },
+  codex: { name: "Codex", cmd: "codex" },
+  antigravity: { name: "Antigravity CLI", cmd: "agy" },
+};
+const expandedRoutes = new Set();
 let downloading = null;
 let systemLanguage = "zh";
 let defaultPrompts = {};
@@ -141,16 +150,116 @@ function renderModelStatus() {
   $("device-desc").textContent = t(cpuOnly ? "device.cpuOnly" : "device.gpu");
 }
 
-/** 识别方式：只显示本地模型或 API 的设置 */
+/** 识别方式：只显示本地模型或 API 的设置；刷新 LLM 调用方式列表 */
 function renderSource() {
   const api = state.config.speech_source === "api";
   $("pane-speech").dataset.source = api ? "api" : "local";
   $("source-desc").textContent = t(api ? "source.apiDesc" : "source.localDesc");
-  // LLM 的调用方式：API，或本机的命令行工具（没装时提示）
-  const llm = ["claude", "codex", "antigravity"].includes(state.config.llm_source) ? state.config.llm_source : "api";
-  $("pane-llm").dataset.source = llm;
-  const missing = llm !== "api" && !cliInstalled.includes(llm);
-  $("llm-source-desc").textContent = t(missing ? "llmSource.missing" : `llmSource.${llm}Desc`, { name: { claude: "Claude Code", codex: "Codex", antigravity: "Antigravity CLI" }[llm], cmd: llm === "antigravity" ? "agy" : llm });
+  renderLlmRoutes();
+}
+
+function normalizeRoutes(list) {
+  const out = [];
+  for (const id of list ?? []) {
+    if (ALL_ROUTES.includes(id) && !out.includes(id)) out.push(id);
+  }
+  return out;
+}
+
+function urlHost(raw) {
+  const s = (raw || "").trim();
+  if (!s) return "";
+  try {
+    return new URL(s).host;
+  } catch {
+    return "";
+  }
+}
+
+function renderLlmRoutes() {
+  const container = $("llm-routes");
+  if (!container || !state) return;
+  const c = state.config;
+  const enabled = normalizeRoutes(c.llm_sources);
+  const disabled = ALL_ROUTES.filter((id) => !enabled.includes(id));
+  const order = [...enabled, ...disabled];
+
+  // 仅在顺序变化时重排节点，避免输入模型名或 API 地址时丢失焦点
+  const currentIds = [...container.children].map((el) => el.dataset.route);
+  if (currentIds.join(",") !== order.join(",")) {
+    for (const id of order) {
+      const card = container.querySelector(`.route-card[data-route="${id}"]`);
+      if (card) container.append(card);
+    }
+  }
+
+  for (const id of order) {
+    const card = container.querySelector(`.route-card[data-route="${id}"]`);
+    if (!card) continue;
+    const idx = enabled.indexOf(id);
+    const isOn = idx !== -1;
+    const isExpanded = expandedRoutes.has(id);
+
+    card.classList.toggle("disabled", !isOn);
+    card.classList.toggle("rank-first", idx === 0);
+    card.classList.toggle("expanded", isExpanded);
+    card.querySelector(".route-head").draggable = isOn && enabled.length > 1;
+    card.querySelector(".route-rank").textContent = isOn ? String(idx + 1) : "·";
+    card.querySelector(".route-enable").checked = isOn;
+    card.querySelector(".route-up").disabled = !isOn || idx === 0;
+    card.querySelector(".route-down").disabled = !isOn || idx === enabled.length - 1;
+    card.querySelector(".route-body").hidden = !isExpanded;
+
+    const summary = card.querySelector(".route-summary");
+    const warn = card.querySelector(".route-warn");
+    const desc = card.querySelector(".route-desc");
+
+    if (id === "api") {
+      const model = (c.polish_model || "").trim();
+      const host = urlHost(c.polish_api);
+      const label = [model, host].filter(Boolean).join(" · ");
+      summary.textContent = label;
+      summary.hidden = !label;
+
+      const emptyUrl = !(c.polish_api || "").trim();
+      warn.textContent = t("llmRoute.notConfigured");
+      warn.hidden = !(isOn && emptyUrl);
+      desc.textContent = t(isOn && emptyUrl ? "llmRoute.apiMissing" : "llmSource.apiDesc");
+      desc.classList.toggle("is-warn", isOn && emptyUrl);
+    } else {
+      const model = (c[`${id}_model`] || "").trim();
+      summary.textContent = model || (isOn ? t("llmRoute.defaultModel") : "");
+      summary.hidden = !summary.textContent;
+
+      const missing = !cliInstalled.includes(id);
+      warn.textContent = t("llmRoute.notInstalled");
+      warn.hidden = !missing;
+      desc.textContent = t(isOn && missing ? "llmSource.missing" : `llmSource.${id}Desc`, CLI_META[id]);
+      desc.classList.toggle("is-warn", isOn && missing);
+    }
+
+    const cdRow = card.querySelector(".route-cooldown");
+    const cd = isOn ? llmCooldowns.find((x) => x.source === id) : null;
+    if (cd) {
+      const time = cd.remaining_secs >= 60
+        ? t("llmRoute.timeMin", { n: Math.ceil(cd.remaining_secs / 60) })
+        : t("llmRoute.timeSec", { n: cd.remaining_secs });
+      card.querySelector(".route-cooldown-text").textContent = t("llmRoute.cooldown", { time, reason: cd.reason });
+      cdRow.hidden = false;
+    } else {
+      cdRow.hidden = true;
+    }
+  }
+}
+
+async function refreshCooldowns() {
+  try {
+    const list = await invoke("get_llm_cooldowns");
+    if (Array.isArray(list)) {
+      llmCooldowns = list;
+      renderLlmRoutes();
+    }
+  } catch {}
 }
 
 function render() {
@@ -196,6 +305,7 @@ function save() {
     try {
       await invoke("save_settings", { config: next.config, autostart: next.autostart });
       saved = next;
+      refreshCooldowns();
       return true;
     } catch (e) {
       toast(String(e), true);
@@ -233,6 +343,7 @@ function showPane(name) {
   document.querySelectorAll(".pane").forEach((p) => (p.hidden = p.id !== `pane-${name}`));
   document.querySelectorAll(".nav-item").forEach((n) => n.classList.toggle("active", n.dataset.section === name));
   $("content").scrollTop = 0;
+  if (name === "llm") refreshCooldowns();
   try {
     localStorage.setItem("aoide.section", name);
   } catch {}
@@ -416,7 +527,7 @@ function bind() {
       else state.config[key] = el.value;
       if (key === "model") renderModelStatus();
       if (key === "ui_language") applyLanguage();
-      if (key === "llm_source") renderSource();
+      if (["claude_model", "codex_model", "antigravity_model", "polish_api", "polish_model"].includes(key)) renderLlmRoutes();
       if (key === "model_dir") {
         clearTimeout(modelDirTimer);
         modelDirTimer = setTimeout(refreshModels, 400);
@@ -424,6 +535,99 @@ function bind() {
       scheduleSave(isTyping(el) ? TYPING_DELAY : 0);
     });
   });
+
+  $("llm-routes-reset").addEventListener("click", () => resetKeys(["llm_sources"]));
+
+  let dragRoute = null;
+  document.querySelectorAll("#llm-routes .route-card").forEach((card) => {
+    const id = card.dataset.route;
+    const head = card.querySelector(".route-head");
+
+    const toggleExpand = () => {
+      if (expandedRoutes.has(id)) expandedRoutes.delete(id);
+      else expandedRoutes.add(id);
+      renderLlmRoutes();
+    };
+
+    head.addEventListener("click", (e) => {
+      if (e.target.closest(".control") || e.target.closest(".route-cooldown")) return;
+      toggleExpand();
+    });
+    card.querySelector(".route-expand").addEventListener("click", toggleExpand);
+
+    card.querySelector(".route-enable").addEventListener("change", (e) => {
+      const list = normalizeRoutes(state.config.llm_sources);
+      if (e.target.checked) {
+        if (!list.includes(id)) list.push(id);
+        if (id === "api" && !(state.config.polish_api || "").trim()) expandedRoutes.add("api");
+      } else {
+        const idx = list.indexOf(id);
+        if (idx !== -1) list.splice(idx, 1);
+      }
+      state.config.llm_sources = list;
+      renderLlmRoutes();
+      scheduleSave();
+    });
+
+    const move = (delta) => {
+      const list = normalizeRoutes(state.config.llm_sources);
+      const idx = list.indexOf(id);
+      const target = idx + delta;
+      if (idx === -1 || target < 0 || target >= list.length) return;
+      [list[idx], list[target]] = [list[target], list[idx]];
+      state.config.llm_sources = list;
+      renderLlmRoutes();
+      scheduleSave();
+    };
+    card.querySelector(".route-up").addEventListener("click", () => move(-1));
+    card.querySelector(".route-down").addEventListener("click", () => move(1));
+
+    card.querySelector(".route-resume").addEventListener("click", async () => {
+      const list = await invoke("clear_llm_cooldown", { source: id }).catch(() => null);
+      if (Array.isArray(list)) {
+        llmCooldowns = list;
+        renderLlmRoutes();
+      }
+    });
+
+    head.addEventListener("dragstart", (e) => {
+      if (!head.draggable) return;
+      dragRoute = id;
+      card.classList.add("dragging");
+      e.dataTransfer.effectAllowed = "move";
+      e.dataTransfer.setData("text/plain", id);
+    });
+    head.addEventListener("dragend", () => {
+      dragRoute = null;
+      document.querySelectorAll("#llm-routes .route-card").forEach((c) => c.classList.remove("dragging", "drag-over"));
+    });
+    card.addEventListener("dragover", (e) => {
+      if (!dragRoute || dragRoute === id) return;
+      if (!normalizeRoutes(state.config.llm_sources).includes(id)) return;
+      e.preventDefault();
+      e.dataTransfer.dropEffect = "move";
+      card.classList.add("drag-over");
+    });
+    card.addEventListener("dragleave", (e) => {
+      if (!card.contains(e.relatedTarget)) card.classList.remove("drag-over");
+    });
+    card.addEventListener("drop", (e) => {
+      card.classList.remove("drag-over");
+      if (!dragRoute || dragRoute === id) return;
+      const list = normalizeRoutes(state.config.llm_sources);
+      const from = list.indexOf(dragRoute);
+      const to = list.indexOf(id);
+      if (from === -1 || to === -1) return;
+      e.preventDefault();
+      list.splice(from, 1);
+      list.splice(to, 0, dragRoute);
+      state.config.llm_sources = list;
+      renderLlmRoutes();
+      scheduleSave();
+    });
+  });
+
+  window.addEventListener("focus", refreshCooldowns);
 
   document.querySelectorAll(".segmented[data-key]").forEach((seg) => {
     seg.addEventListener("click", (e) => {
@@ -595,6 +799,7 @@ async function init() {
   models = s.models;
   defaultModelDir = s.default_model_dir;
   cliInstalled = s.cli_installed ?? [];
+  llmCooldowns = s.llm_cooldowns ?? [];
   systemLanguage = s.system_language;
   PLATFORM = s.platform;
   // 蓝牙耳机改用内置麦克风：只在 macOS 上实现
@@ -608,6 +813,10 @@ async function init() {
   };
   defaults = { config: s.defaults, autostart: false };
   state = { config: s.config, autostart: s.autostart };
+  state.config.llm_sources = normalizeRoutes(state.config.llm_sources);
+  if (state.config.llm_sources.includes("api") && !(state.config.polish_api || "").trim()) {
+    expandedRoutes.add("api");
+  }
   saved = clone(state);
   setupResetButtons();
   initNav();
