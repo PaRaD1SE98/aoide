@@ -54,6 +54,8 @@ jobs:
         if: runner.os == 'Windows'
         uses: jakoch/install-vulkan-sdk-action@v1
         with:
+          # 固定版本：1.4.370.0 下 whisper.cpp 的 Vulkan 着色器缺少 rte 变体，链接失败（v0.7.1）
+          vulkan_version: 1.4.363.1
           install_runtime: true
           cache: true
           stripdown: true
