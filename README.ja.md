@@ -120,7 +120,7 @@ LLM の呼び出し方は 2 通りあり、設定の **呼び出し方法** で�
 - *API Key* — サーバー側で不要な場合は空欄のままにします
 - *モデル名*
 
-**API を使わず、サブスクリプションの枠で。** [Claude Code](https://claude.com/claude-code) か [Codex](https://developers.openai.com/codex/cli) をインストールしてログイン済みなら、**呼び出し方法** を *Claude Code* または *Codex* にできます。Aoide はリクエストのたびにコマンドラインツール（`claude` / `codex`）を実行します。ツール、フック、セッション履歴は無効にし、思考の強さは最低にします。トークン課金ではなく、サブスクリプションの枠を使います。そのぶん API より遅く、Claude Code で 1 回あたり 1〜2 秒、Codex で数秒かかります。モデル名が空欄ならそれぞれの既定のモデルを使い、自分で指定することもできます。Claude Code では `sonnet` がおすすめです（思考を抑えると `haiku` と同じくらい速く、より正確です）。
+**API を使わず、サブスクリプションの枠で。** [Claude Code](https://claude.com/claude-code) か [Codex](https://developers.openai.com/codex/cli) をインストールしてログイン済みなら、**呼び出し方法** を *Claude Code* または *Codex* にできます。Aoide はリクエストのたびにコマンドラインツール（`claude` / `codex`）を実行します。ツール、フック、セッション履歴は無効にし、思考の強さは最低にします。トークン課金ではなく、サブスクリプションの枠を使います。そのぶん API より遅く、Claude Code で 1 回あたり 1〜2 秒、Codex で数秒かかります。Claude Code は既定で `sonnet` を使います（思考を抑えると `haiku` と同じくらい速く、より正確です）。別のモデルにすることもできます。Codex はモデル名が空欄なら既定のモデルを使います。
 
 *Antigravity*（[Antigravity CLI](https://antigravity.google/docs/cli/install)、コマンドは `agy`。先にターミナルで一度実行してログインしてください）も選べます。1 回あたり数秒かかり、画面コンテキストには対応していません。また、リクエストごとに大きなツール説明が付くため枠の消費が多く、枠の小さいプランではすぐに使い切ります。
 
@@ -144,26 +144,26 @@ LLM の呼び出し方は 2 通りあり、設定の **呼び出し方法** で�
 | `model` | `sense-voice` | SenseVoice：`sense-voice`（中・英・日・韓・粵）/ `sense-voice-yue`（広東語強化版）。Whisper：`tiny` / `base` / `small` / `medium` / `large-v3-turbo-q5_0` / `large-v3-turbo` / `large-v2` / `large-v3` |
 | `model_dir` | *（空）* | モデルの保存先。空欄 = `%LOCALAPPDATA%\Aoide\models`（macOS：`~/Library/Application Support/Aoide/models`） |
 | `language` | `auto` | 文字起こしの言語。`auto` で自動検出。SenseVoice は `zh` / `en` / `ja` / `ko` / `yue` / `auto` に対応 |
-| `max_duration` | `90` | 1 回の録音の最大秒数。超えると自動で停止します |
+| `max_duration` | `120` | 1 回の録音の最大秒数。超えると自動で停止します |
 | `min_duration` | `3` | これより短い録音は、無音を足してこの長さにしてから認識します。`0` で無効 |
 | `mute_while_recording` | `true` | 録音中は音を再生しているほかのアプリをミュートし、終了後に元に戻します。Aoide の効果音には影響しません。macOS では出力デバイスをミュートします |
 | `builtin_mic_for_bluetooth` | `true` | macOS のみ：既定のマイクが Bluetooth イヤホンのとき、Mac 内蔵のマイクで録音します。イヤホンのマイクを使うと通話モードに切り替わり、再生音質が落ちて終了後に音が途切れます。内蔵マイクがない場合はイヤホンのマイクを使います |
 | `device` | `gpu` | `gpu`（Vulkan。Apple シリコンの Mac では Metal、Intel Mac では CPU）/ `cpu`。Whisper のみ有効で、SenseVoice は常に CPU で動作します |
 | `polish` | `true` | LLM による整形を有効にする（LLM が未設定の場合はスキップ） |
 | `llm_source` | `api` | LLM の呼び出し方法：`api`（OpenAI 互換 API）、`claude`（Claude Code コマンドライン）、`codex`（Codex コマンドライン）、`antigravity`（Antigravity コマンドライン） |
-| `claude_model` | *（空）* | `claude --model` に渡すモデル（例：`sonnet`）。空なら Claude Code の既定のモデル |
+| `claude_model` | `sonnet` | `claude --model` に渡すモデル。空なら Claude Code の既定のモデル |
 | `codex_model` | *（空）* | `codex --model` に渡すモデル。空なら Codex の既定のモデル |
 | `antigravity_model` | *（空）* | `agy --model` に渡すモデル。空なら Antigravity の既定のモデル |
 | `polish_api` | *（空）* | OpenAI 互換 API のベース URL。例：`https://api.openai.com/v1` |
 | `polish_api_key` | *（空）* | API キー。不要な場合は空欄 |
 | `polish_model` | *（空）* | モデル名 |
 | `polish_no_think` | `true` | API パラメーター（`reasoning_effort` など）で推論モデルに思考を省かせる。対応していない場合は無視されます。コマンドラインツールでは思考の強さを最低にします |
-| `polish_min_seconds` | `10` | これより短い録音（秒）は整形せず、文字起こし結果をそのまま出力します |
-| `polish_min_chars` | `12` | これより短い文字起こし結果（空白を除く）は整形せずそのまま出力します。音声で修正には影響しません |
-| `polish_repeat_seconds` | `30` | 短い音声の結果が出てからこの秒数以内にもう一度短く話すと、前回までの認識結果も添えて LLM で整形し、誤認識を直しやすくします。`0` でオフ |
+| `polish_min_seconds` | `1` | これより短い録音（秒）は整形せず、文字起こし結果をそのまま出力します |
+| `polish_min_chars` | `5` | これより短い文字起こし結果（空白を除く）は整形せずそのまま出力します。音声で修正には影響しません |
+| `polish_repeat_seconds` | `5` | 短い音声の結果が出てからこの秒数以内にもう一度短く話すと、前回までの認識結果も添えて LLM で整形し、誤認識を直しやすくします。`0` でオフ |
 | `screen_context` | `false` | 録音を始めたときに今のウィンドウをスクリーンショットし、入力欄の周りのコンテキストとして認識結果と一緒に LLM に送ります。スクリーンショットは設定した LLM サービスに送られます。モデルが画像に対応していない場合は付けずに送ります |
 | `insert_smart` | `true` | カーソルの前後にテキストがあるとき、文脈に合わせて挿入する |
-| `insert_min_seconds` / `insert_min_chars` | `10` / `12` | これより短い録音・文字起こし結果は LLM を使わずそのまま挿入します |
+| `insert_min_seconds` / `insert_min_chars` | `0` / `0` | これより短い録音・文字起こし結果は LLM を使わずそのまま挿入します |
 | `vocab_enabled` | `true` | 辞書を認識に使う。認識結果の中で読みが近い語を LLM に渡し、文脈から使うかどうかを判断させます。Whisper モデルや音声認識 API では、認識のプロンプトにも辞書の語を入れます。LLM の設定が必要です |
 | `learn_from_edits` | `true` | 認識結果を手動で直したとき、直した人名や専門用語を辞書に追加する（一般的な語は追加しません）。LLM の設定が必要です |
 | `vocab_max_terms` | `300` | 自動で覚える語の上限。超えると、使用が少なく最も長く使われていないものから削除します（手動で追加した語は削除しません） |

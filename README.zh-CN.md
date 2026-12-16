@@ -120,7 +120,7 @@ Aoide 使用 OpenAI 的语音识别格式（`POST {API 地址}/audio/transcripti
 - *API Key* —— 服务端不需要时留空
 - *模型名*
 
-**不用 API，用订阅额度。** 如果本机装了 [Claude Code](https://claude.com/claude-code) 或 [Codex](https://developers.openai.com/codex/cli) 并已登录，可以把 **调用方式** 改成 *Claude Code* 或 *Codex*。Aoide 每次请求会运行对应的命令行工具（`claude` / `codex`），关掉工具、钩子和会话记录，思考强度调到最低，用的是订阅额度，不另外按 token 计费。代价是比 API 慢：Claude Code 每次大约一两秒，Codex 每次几秒。模型名留空就用各自的默认模型，也可以自己填；Claude Code 推荐填 `sonnet`（调低思考后和 `haiku` 一样快，更准）。
+**不用 API，用订阅额度。** 如果本机装了 [Claude Code](https://claude.com/claude-code) 或 [Codex](https://developers.openai.com/codex/cli) 并已登录，可以把 **调用方式** 改成 *Claude Code* 或 *Codex*。Aoide 每次请求会运行对应的命令行工具（`claude` / `codex`），关掉工具、钩子和会话记录，思考强度调到最低，用的是订阅额度，不另外按 token 计费。代价是比 API 慢：Claude Code 每次大约一两秒，Codex 每次几秒。Claude Code 默认用 `sonnet`（调低思考后和 `haiku` 一样快，更准），也可以改成别的；Codex 的模型名留空就用它的默认模型。
 
 也可以选 *Antigravity*（[Antigravity CLI](https://antigravity.google/docs/cli/install)，命令 `agy`，先在终端里运行一次并登录）。它每次请求要几秒，不支持屏幕上下文，而且每次请求自带一大段工具说明，消耗的额度比较多，额度小的账号很快会用完。
 
@@ -144,26 +144,26 @@ Aoide 使用 OpenAI 的语音识别格式（`POST {API 地址}/audio/transcripti
 | `model` | `sense-voice` | SenseVoice：`sense-voice`（中英日韩粤）/ `sense-voice-yue`（粤语增强）。Whisper：`tiny` / `base` / `small` / `medium` / `large-v3-turbo-q5_0` / `large-v3-turbo` / `large-v2` / `large-v3` |
 | `model_dir` | *（空）* | 模型存放目录，留空 = `%LOCALAPPDATA%\Aoide\models`（macOS：`~/Library/Application Support/Aoide/models`） |
 | `language` | `auto` | 转录语言，`auto` 为自动检测。SenseVoice 支持 `zh` / `en` / `ja` / `ko` / `yue` / `auto` |
-| `max_duration` | `90` | 单次录音最长秒数，超时自动停止 |
+| `max_duration` | `120` | 单次录音最长秒数，超时自动停止 |
 | `min_duration` | `3` | 短于此秒数的录音用静音补齐到该长度再识别；设 `0` 关闭 |
 | `mute_while_recording` | `true` | 录音期间静音其他正在播放声音的程序，结束后恢复；Aoide 自己的提示音不受影响。macOS 上静音的是输出设备 |
 | `builtin_mic_for_bluetooth` | `true` | 仅 macOS：默认麦克风是蓝牙耳机时改用电脑内置的麦克风录音。用耳机麦克风会让耳机切到通话模式，播放音质变差、结束后断音；没有内置麦克风时仍用耳机的 |
 | `device` | `gpu` | `gpu`（Vulkan；Apple 芯片的 Mac 上为 Metal，Intel Mac 上为 CPU）/ `cpu`。仅对 Whisper 生效，SenseVoice 固定使用 CPU |
 | `polish` | `true` | 是否启用 LLM 润色（没配置 LLM 时自动跳过） |
 | `llm_source` | `api` | LLM 的调用方式：`api`（OpenAI 格式 API）、`claude`（Claude Code 命令行）或 `codex`（Codex 命令行）或 `antigravity`（Antigravity 命令行） |
-| `claude_model` | *（空）* | 传给 `claude --model` 的模型，如 `sonnet`；留空用 Claude Code 的默认模型 |
+| `claude_model` | `sonnet` | 传给 `claude --model` 的模型；留空用 Claude Code 的默认模型 |
 | `codex_model` | *（空）* | 传给 `codex --model` 的模型；留空用 Codex 的默认模型 |
 | `antigravity_model` | *（空）* | 传给 `agy --model` 的模型；留空用 Antigravity 的默认模型 |
 | `polish_api` | *（空）* | OpenAI 格式 API base，如 `https://api.openai.com/v1` |
 | `polish_api_key` | *（空）* | API Key，不需要时留空 |
 | `polish_model` | *（空）* | 模型名 |
 | `polish_no_think` | `true` | 通过 API 参数（`reasoning_effort` 等）让推理模型跳过思考，不支持时自动忽略；用命令行工具时把思考强度调到最低 |
-| `polish_min_seconds` | `10` | 录音短于此秒数时不润色，直接输出转写结果 |
-| `polish_min_chars` | `12` | 转录结果短于此字符数（去空格）时不润色直接输出；语音修订不受影响 |
-| `polish_repeat_seconds` | `30` | 上一句短语音出结果后这么多秒内又说了一句短语音，这次照样交给 LLM，并附上前几次的识别结果，方便纠正识别错误；`0` 关闭 |
+| `polish_min_seconds` | `1` | 录音短于此秒数时不润色，直接输出转写结果 |
+| `polish_min_chars` | `5` | 转录结果短于此字符数（去空格）时不润色直接输出；语音修订不受影响 |
+| `polish_repeat_seconds` | `5` | 上一句短语音出结果后这么多秒内又说了一句短语音，这次照样交给 LLM，并附上前几次的识别结果，方便纠正识别错误；`0` 关闭 |
 | `screen_context` | `false` | 开始录音时截取当前窗口，作为输入框附近的上下文，连同识别结果一起发给 LLM。截图会发给你配置的 LLM 服务；模型不支持图片时自动不带截图 |
 | `insert_smart` | `true` | 光标前后有文字时按上下文插入 |
-| `insert_min_seconds` / `insert_min_chars` | `10` / `12` | 录音 / 转写结果短于此值时直接插入，不调用 LLM |
+| `insert_min_seconds` / `insert_min_chars` | `0` / `0` | 录音 / 转写结果短于此值时直接插入，不调用 LLM |
 | `vocab_enabled` | `true` | 用词库帮助识别：识别结果里读音对得上的词条交给 LLM，由它结合上下文决定改不改；用 Whisper 模型或语音识别 API 时，词条还会放进识别的提示词。需要配置 LLM |
 | `learn_from_edits` | `true` | 你手动改正识别结果时，把改对的人名、专业术语加入词库（常用词不会加入）。需要配置 LLM |
 | `vocab_max_terms` | `300` | 自动学到的词条数上限；超出时删掉最少用到、最久没用到的，手动添加的不会删 |

@@ -120,7 +120,7 @@ There are two ways to call the LLM, chosen under **How to call the LLM** in Sett
 - *API Key* — leave empty if your server doesn't require one
 - *Model name*
 
-**Without an API, on your subscription.** If you have [Claude Code](https://claude.com/claude-code) or [Codex](https://developers.openai.com/codex/cli) installed and signed in, set **How to call the LLM** to *Claude Code* or *Codex*. Aoide then runs the command line tool (`claude` / `codex`) for each request, with tools, hooks and session history turned off and reasoning set to its lowest, so the work counts against your subscription instead of being billed per token. It is slower than an API: about a second or two per request with Claude Code, a few seconds with Codex. Each uses its own default model unless you enter one; with Claude Code, `sonnet` is a good choice (as fast as `haiku` at low reasoning, and more accurate).
+**Without an API, on your subscription.** If you have [Claude Code](https://claude.com/claude-code) or [Codex](https://developers.openai.com/codex/cli) installed and signed in, set **How to call the LLM** to *Claude Code* or *Codex*. Aoide then runs the command line tool (`claude` / `codex`) for each request, with tools, hooks and session history turned off and reasoning set to its lowest, so the work counts against your subscription instead of being billed per token. It is slower than an API: about a second or two per request with Claude Code, a few seconds with Codex. Claude Code uses `sonnet` unless you enter another model (at low reasoning it is as fast as `haiku`, and more accurate); Codex uses its own default model unless you enter one.
 
 *Antigravity* ([Antigravity CLI](https://antigravity.google/docs/cli/install), the `agy` command; run it once in a terminal and sign in first) is also available. Each request takes a few seconds, screen context is not supported, and every request carries a large built-in tool description, so it uses a fair amount of quota and a small plan runs out quickly.
 
@@ -144,26 +144,26 @@ Settings are stored in `%APPDATA%\Aoide\config.json` (macOS: `~/Library/Applicat
 | `model` | `sense-voice` | SenseVoice: `sense-voice` (zh/en/ja/ko/yue) / `sense-voice-yue` (Cantonese-tuned). Whisper: `tiny` / `base` / `small` / `medium` / `large-v3-turbo-q5_0` / `large-v3-turbo` / `large-v2` / `large-v3` |
 | `model_dir` | *(empty)* | Where models are stored. Empty = `%LOCALAPPDATA%\Aoide\models` (macOS: `~/Library/Application Support/Aoide/models`) |
 | `language` | `auto` | Transcription language; `auto` to auto-detect. SenseVoice supports `zh` / `en` / `ja` / `ko` / `yue` / `auto` |
-| `max_duration` | `90` | Maximum recording length in seconds; recording stops automatically |
+| `max_duration` | `120` | Maximum recording length in seconds; recording stops automatically |
 | `min_duration` | `3` | Recordings shorter than this are padded with silence to this length; `0` disables |
 | `mute_while_recording` | `true` | Mute other apps that are playing audio while recording, and restore them afterwards. Aoide's own cues are not affected. On macOS the output device is muted |
 | `builtin_mic_for_bluetooth` | `true` | macOS only: when the default microphone is a Bluetooth headset, record with the Mac's built-in microphone instead. The headset's microphone switches it to call mode, so playback sounds worse and drops out afterwards. Without a built-in microphone, the headset's is used |
 | `device` | `gpu` | `gpu` (Vulkan; Metal on Apple silicon Macs, CPU on Intel Macs) / `cpu`. Whisper only; SenseVoice always runs on the CPU |
 | `polish` | `true` | Enable LLM polishing (skipped while no LLM is set up) |
 | `llm_source` | `api` | How to call the LLM: `api` (OpenAI-compatible API), `claude` (Claude Code command line tool) , `codex` (Codex command line tool) or `antigravity` (Antigravity command line tool) |
-| `claude_model` | *(empty)* | Model passed to `claude --model`, e.g. `sonnet`; empty uses Claude Code's default |
+| `claude_model` | `sonnet` | Model passed to `claude --model`; empty uses Claude Code's default |
 | `codex_model` | *(empty)* | Model passed to `codex --model`; empty uses Codex's default |
 | `antigravity_model` | *(empty)* | Model passed to `agy --model`; empty uses Antigravity's default |
 | `polish_api` | *(empty)* | OpenAI-compatible API base URL, e.g. `https://api.openai.com/v1` |
 | `polish_api_key` | *(empty)* | API key; leave empty if not required |
 | `polish_model` | *(empty)* | Model name |
 | `polish_no_think` | `true` | Ask reasoning models to skip thinking via API parameters (`reasoning_effort`, etc.), ignored where unsupported; with a command line tool, reasoning is set to its lowest |
-| `polish_min_seconds` | `10` | Recordings shorter than this (in seconds) are output as transcribed, without polishing |
-| `polish_min_chars` | `12` | Transcripts shorter than this (ignoring spaces) are output as-is without polishing. Doesn't apply to voice edits |
-| `polish_repeat_seconds` | `30` | A short dictation within this many seconds of the last short one is polished anyway, with the earlier transcripts given to the LLM so it can fix misrecognized words. `0` turns this off |
+| `polish_min_seconds` | `1` | Recordings shorter than this (in seconds) are output as transcribed, without polishing |
+| `polish_min_chars` | `5` | Transcripts shorter than this (ignoring spaces) are output as-is without polishing. Doesn't apply to voice edits |
+| `polish_repeat_seconds` | `5` | A short dictation within this many seconds of the last short one is polished anyway, with the earlier transcripts given to the LLM so it can fix misrecognized words. `0` turns this off |
 | `screen_context` | `false` | When you start dictating, take a screenshot of the current window and send it to the LLM with the transcript, as context from around the input box. The screenshot goes to the LLM service you set up; if the model doesn't accept images, it is left out |
 | `insert_smart` | `true` | Context-aware insertion when there is text around the cursor |
-| `insert_min_seconds` / `insert_min_chars` | `10` / `12` | Shorter recordings / transcripts are inserted as-is without calling the LLM |
+| `insert_min_seconds` / `insert_min_chars` | `0` / `0` | Shorter recordings / transcripts are inserted as-is without calling the LLM |
 | `vocab_enabled` | `true` | Use the vocabulary: words that sound like something in the transcript are given to the LLM, which decides from the context whether to use them. With Whisper models or a speech recognition API, the vocabulary also goes into the recognition prompt. Needs an LLM |
 | `learn_from_edits` | `true` | When you correct a transcript, add the names and specialised terms you fixed to the vocabulary (ordinary words are not added). Needs an LLM |
 | `vocab_max_terms` | `300` | Maximum number of learned words. Above it, the ones used least and longest ago are removed; words added by hand are kept |
