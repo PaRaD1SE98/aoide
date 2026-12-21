@@ -8,12 +8,14 @@
 //! - 参数里不放多行文字：Windows 上经 npm 安装的命令是 .cmd，参数里不能有换行。输出风格等说明和任务一起放进标准输入
 //! - 工作目录用应用数据目录下的空文件夹，不会读到某个项目的说明文件
 //! - 命令不在 PATH 里时再到常见的安装位置找（macOS 上从访达启动的应用拿不到终端里的 PATH）
+//! - 环境变量每次起进程时重新取（见 environment）：用户改了以后不用重启 Aoide，更新后自动重启也不会沿用旧的
 //! - Antigravity 启动要 3 秒左右，所以开始录音时先把进程起好等着（见 warm），录完直接把提示词送进去
 
 use crate::config::Config;
 use crate::screen::Shot;
 use base64::Engine;
 use serde_json::{json, Value};
+use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -88,9 +90,16 @@ fn extra_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-/// 子进程用的 PATH：当前的 PATH 加上常见的安装位置
-fn search_path() -> Vec<PathBuf> {
-    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
+/// 子进程用的环境变量：系统里现在的值；取不到时用本进程的
+fn environment() -> Vec<(OsString, OsString)> {
+    crate::platform::current_environment().unwrap_or_else(|| std::env::vars_os().collect())
+}
+
+/// 子进程用的 PATH：env 里的 PATH 加上常见的安装位置
+fn search_path(env: &[(OsString, OsString)]) -> Vec<PathBuf> {
+    // Windows 上这个变量一般写作 Path
+    let path = env.iter().find(|(name, _)| if cfg!(windows) { name.eq_ignore_ascii_case("PATH") } else { name == "PATH" });
+    let mut dirs: Vec<PathBuf> = path.map(|(_, p)| std::env::split_paths(p).collect()).unwrap_or_default();
     for d in extra_dirs() {
         if !dirs.contains(&d) {
             dirs.push(d);
@@ -107,7 +116,7 @@ fn locate(command: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
 
 /// 命令行工具装了没有（设置页用来提示）
 pub fn installed(tool: Tool) -> bool {
-    locate(tool.command(), &search_path()).is_some()
+    locate(tool.command(), &search_path(&environment())).is_some()
 }
 
 /// 用命令行工具跑一次请求，返回模型输出的文字。system 是附加的说明（输出风格），和 prompt 一起放进消息；
@@ -235,7 +244,8 @@ fn antigravity_message(message: &str) -> Vec<u8> {
 /// 起子进程，返回它和要写进标准输入的内容。request 为 None 是预热（只有 Antigravity：参数里不含提示词）
 fn spawn(tool: Tool, request: Option<(&str, Option<&Shot>)>, cfg: &Config) -> Result<(Child, Vec<u8>), String> {
     let (message, screen) = request.unwrap_or(("", None));
-    let dirs = search_path();
+    let env = environment();
+    let dirs = search_path(&env);
     let Some(binary) = locate(tool.command(), &dirs) else {
         return Err(crate::trf!(
             "没有找到 {} 命令：请先安装 {} 并登录",
@@ -250,6 +260,7 @@ fn spawn(tool: Tool, request: Option<(&str, Option<&Shot>)>, cfg: &Config) -> Re
 
     let mut command = Command::new(&binary);
     command.current_dir(&work).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    command.env_clear().envs(env);
     if let Ok(path) = std::env::join_paths(&dirs) {
         command.env("PATH", path);
     }
@@ -410,6 +421,31 @@ fn antigravity_event(event: &Value) -> Option<Result<String, String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 本进程启动后环境变量过时了（多出来的、改过的），子进程用的仍是系统里现在的值
+    #[cfg(windows)]
+    #[test]
+    fn child_environment_is_current() {
+        std::env::set_var("AOIDE_TEST_STALE", "old");
+        let env = environment();
+        let has = |name: &str| env.iter().any(|(n, v)| n.eq_ignore_ascii_case(name) && !v.is_empty());
+        assert!(!has("AOIDE_TEST_STALE"));
+        // 命令行工具要靠这些找到自己的配置和 cmd
+        for name in ["PATH", "SystemRoot", "ComSpec", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP"] {
+            assert!(has(name), "{name}");
+        }
+        assert!(!search_path(&env).is_empty());
+    }
+
+    /// 手动运行：看子进程会拿到的某个环境变量
+    /// VAR=名字 cargo test --lib print_child_variable -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn print_child_variable() {
+        let name = std::env::var("VAR").unwrap();
+        println!("own: {:?}", std::env::var_os(&name));
+        println!("child: {:?}", environment().into_iter().find(|(n, _)| n.eq_ignore_ascii_case(&name)));
+    }
 
     #[test]
     fn reads_claude_events() {

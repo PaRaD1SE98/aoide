@@ -10,10 +10,15 @@ pub mod popup;
 pub mod screen;
 pub mod sound;
 
+use std::ffi::OsString;
+use std::os::windows::ffi::OsStringExt;
 use tauri::{App, AppHandle, Manager};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Globalization::GetUserDefaultUILanguage;
+use windows::Win32::Security::{TOKEN_DUPLICATE, TOKEN_QUERY};
 use windows::Win32::System::DataExchange::GetClipboardSequenceNumber;
+use windows::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
+use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyboardType;
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{SC_KEYMENU, WM_SYSCOMMAND};
@@ -97,6 +102,36 @@ pub fn jis_keyboard() -> bool {
 /// 剪贴板内容每次改变都会变化的序号
 pub fn clipboard_sequence() -> u64 {
     unsafe { GetClipboardSequenceNumber() }.into()
+}
+
+/// 现在的系统和用户环境变量，和从开始菜单新打开的程序拿到的一样；取不到时返回 None。
+/// 本进程自己的环境变量停在启动那一刻，更新后自动重启还会沿用旧进程的，用户后来改的都看不到
+pub fn current_environment() -> Option<Vec<(OsString, OsString)>> {
+    unsafe {
+        let mut token = HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE, &mut token).ok()?;
+        let mut block = std::ptr::null_mut();
+        let created = CreateEnvironmentBlock(&mut block, Some(token), false);
+        let _ = CloseHandle(token);
+        created.ok()?;
+
+        // 一串以 0 结尾的「名字=值」，最后再多一个 0
+        let mut vars = Vec::new();
+        let mut entry = block as *const u16;
+        while *entry != 0 {
+            let len = (0..).take_while(|&i| *entry.add(i) != 0).count();
+            let text = std::slice::from_raw_parts(entry, len);
+            // 从第二个字符找等号：「=C:=C:\」这种以等号开头的是系统内部用的，不要
+            if let Some(eq) = text.iter().skip(1).position(|&c| c == b'=' as u16).map(|i| i + 1) {
+                if text[0] != b'=' as u16 {
+                    vars.push((OsString::from_wide(&text[..eq]), OsString::from_wide(&text[eq + 1..])));
+                }
+            }
+            entry = entry.add(len + 1);
+        }
+        let _ = DestroyEnvironmentBlock(block);
+        Some(vars)
+    }
 }
 
 /// 用默认程序打开文件、文件夹或网址

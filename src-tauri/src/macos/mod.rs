@@ -202,6 +202,11 @@ pub fn relaunch_after_exit() {
     }
 }
 
+/// 现在的系统和用户环境变量（见 win/mod.rs）；macOS 上沿用本进程的
+pub fn current_environment() -> Option<Vec<(std::ffi::OsString, std::ffi::OsString)>> {
+    None
+}
+
 /// 用默认程序打开文件、文件夹或网址
 pub fn open(target: impl AsRef<std::ffi::OsStr>) -> std::io::Result<()> {
     std::process::Command::new("open").arg(target).spawn().map(|_| ())
