@@ -16,6 +16,7 @@ const JPEG_QUALITY: u8 = 80;
 /// 录完音后最多再等截图多久（目标程序卡住时不至于拖住输出）
 const WAIT: Duration = Duration::from_millis(1500);
 
+#[derive(Clone)]
 pub struct Shot {
     jpeg: Vec<u8>,
     pub width: u32,

@@ -44,6 +44,7 @@ If you find Aoide useful, please give it a ⭐ star. It helps more people discov
 |---|---|---|
 | **Dictate** | Tap `Right Alt` → speak → tap `Right Alt` again | Transcribed, polished, and pasted into the focused input box |
 | **Cancel** | Press `Esc` while recording or transcribing | The task is discarded, nothing is typed |
+| **Skip polishing** | While the LLM is polishing (the floating bar turns gold), move the mouse onto the bar and click the skip button on its right | Stops waiting for the LLM and types what you said as transcribed |
 | **Voice edit** | Select some text → hold `Right Alt` and press `Space` → say how to change it → tap `Right Alt` | The LLM rewrites the selection according to your instruction and replaces it |
 | **Voice translation** | Hold `Right Alt` and press `T` → speak → tap `Right Alt` | The LLM translates what you said into the target language and types it. A card then shows the recognized text: fix any misrecognized words and click **Retranslate** to replace the translation in the input box. Pick the target language above the floating bar while recording, or in Settings |
 

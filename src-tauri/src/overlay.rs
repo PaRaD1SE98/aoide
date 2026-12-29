@@ -2,7 +2,8 @@
 //! 显示期间持续跟随焦点：切到另一块屏幕上的输入框，悬浮条也换到那块屏幕的同一位置
 //!
 //! 鼠标移到胶囊上时，两侧像水滴一样分出圆形按钮：左边取消（同取消键），右边完成（同再按一次主热键，结束录音开始识别）；
-//! 识别、润色中只有取消。腾不出手按键盘时可以只用鼠标。
+//! LLM 整理听写结果时右边换成跳过（不再等 LLM，直接输出听写原文）；识别、修订、翻译中只有取消。
+//! 腾不出手按键盘时可以只用鼠标。
 //!
 //! 这里是与平台无关的部分：状态、淡入淡出、波形动画、按钮的悬停和点击、绘制（tiny-skia）。
 //! 窗口本身是各平台的原生窗口（win/overlay.rs、macos/overlay.rs）：不抢焦点，点按钮也不会，不影响打字和粘贴；
@@ -24,8 +25,9 @@ pub enum Mode {
     Translating,
     /// 录音结束，转写中
     Processing,
-    /// LLM 润色 / 修订中
-    Polishing,
+    /// LLM 润色 / 修订 / 翻译中。skippable：正在整理听写结果，可以跳过、直接输出听写原文（右边显示跳过按钮）；
+    /// 修订、翻译的识别结果不是用户要的文字，不能跳过
+    Polishing { skippable: bool },
 }
 
 /// 胶囊的逻辑尺寸（按显示器缩放）
@@ -103,6 +105,7 @@ pub(crate) enum Part {
     Capsule,
     Cancel,
     Confirm,
+    Skip,
 }
 
 /// 点了悬浮条上的按钮（各平台的悬浮窗线程调用）：和按对应的热键一样处理
@@ -110,6 +113,7 @@ pub(crate) fn clicked(part: Part) {
     let ev = match part {
         Part::Cancel => crate::hotkeys::HotkeyEvent::Cancel,
         Part::Confirm => crate::hotkeys::HotkeyEvent::Confirm,
+        Part::Skip => crate::hotkeys::HotkeyEvent::Skip,
         Part::Capsule => return,
     };
     log::info!("Overlay button clicked: {part:?}");
@@ -129,9 +133,12 @@ pub(crate) struct Anim {
     start: Instant,
     /// 录音快到最长时长时剩下的秒数（向上取整），显示在胶囊右侧
     countdown: Option<u32>,
-    /// 鼠标停在悬浮条上（两侧显示按钮）；spread 是按钮从胶囊里分出来的进度 0..1（见 bud）
+    /// 鼠标停在悬浮条上（两侧显示按钮）；spread 是左、右两边的按钮从胶囊里分出来的进度 0..1（见 bud）：
+    /// 分开算，状态变了、右边的按钮出现或消失时，左边的不动
     hover: bool,
-    spread: f32,
+    spread: [f32; 2],
+    /// 右边的按钮：完成或跳过，收回去的过程中也还是它
+    right: Part,
     /// 鼠标下的按钮、按下时所在的按钮、上一帧左键是否按着（判断点击）
     hot: Option<Part>,
     pressed: Option<Part>,
@@ -150,20 +157,26 @@ impl Anim {
             start: Instant::now(),
             countdown: None,
             hover: false,
-            spread: 0.0,
+            spread: [0.0; 2],
+            right: Part::Confirm,
             hot: None,
             pressed: None,
             was_down: false,
         }
     }
 
-    /// 当前状态有哪些按钮（取消，完成）：录音时都有，识别、润色中只有取消
-    fn buttons(&self) -> (bool, bool) {
+    /// 当前状态有哪些按钮：左边有没有取消，右边是哪个（录音时是完成，整理听写结果时是跳过）
+    fn buttons(&self) -> (bool, Option<Part>) {
         match self.shown_mode {
-            Mode::Recording | Mode::Revising | Mode::Translating => (true, true),
-            Mode::Processing | Mode::Polishing => (true, false),
-            Mode::Hidden => (false, false),
+            Mode::Recording | Mode::Revising | Mode::Translating => (true, Some(Part::Confirm)),
+            Mode::Polishing { skippable: true } => (true, Some(Part::Skip)),
+            Mode::Processing | Mode::Polishing { skippable: false } => (true, None),
+            Mode::Hidden => (false, None),
         }
+    }
+
+    fn polishing(&self) -> bool {
+        matches!(self.shown_mode, Mode::Polishing { .. })
     }
 
     /// 窗口内的逻辑坐标 (x, y) 落在哪个部位。按钮只在展开（鼠标停在悬浮条上）时才算；其余地方鼠标穿透
@@ -172,12 +185,19 @@ impl Anim {
             return None;
         }
         let in_button = |cx: f32| (x - cx).powi(2) + (y - HEIGHT / 2.0).powi(2) <= (BUTTON / 2.0).powi(2);
-        let (cancel, confirm) = self.buttons();
+        let (cancel, right) = self.buttons();
         if self.hover && cancel && in_button(BUTTON / 2.0) {
             return Some(Part::Cancel);
         }
-        if self.hover && confirm && in_button(WINDOW_WIDTH - BUTTON / 2.0) {
-            return Some(Part::Confirm);
+        if self.hover && in_button(WINDOW_WIDTH - BUTTON / 2.0) {
+            // 点完「完成」后鼠标往往还停在原处，接着出现的跳过正好在鼠标下。识别中（按钮还没有）和跳过分出来的途中，
+            // 这里点了没有反应，也不穿透：连着多点的一下既不会误跳过，也不会点到下面的窗口上
+            match right {
+                Some(Part::Skip) if self.spread[1] < 1.0 => return Some(Part::Capsule),
+                Some(part) => return Some(part),
+                None if self.shown_mode == Mode::Processing => return Some(Part::Capsule),
+                None => {}
+            }
         }
         ((SIDE..=SIDE + WIDTH).contains(&x) && (0.0..=HEIGHT).contains(&y)).then_some(Part::Capsule)
     }
@@ -239,8 +259,16 @@ impl Anim {
         } else {
             self.alpha = (self.alpha + FADE_PER_FRAME).min(1.0);
         }
-        let step = FRAME_MS as f32 / if self.hover { SPREAD_OUT_MS } else { -SPREAD_IN_MS };
-        self.spread = (self.spread + step).clamp(0.0, 1.0);
+        let (cancel, right) = self.buttons();
+        // 右边换成了另一个按钮：从胶囊里重新分出来
+        if let Some(part) = right.filter(|&p| p != self.right) {
+            self.right = part;
+            self.spread[1] = 0.0;
+        }
+        for (spread, shown) in self.spread.iter_mut().zip([cancel, right.is_some()]) {
+            let step = FRAME_MS as f32 / if self.hover && shown { SPREAD_OUT_MS } else { -SPREAD_IN_MS };
+            *spread = (*spread + step).clamp(0.0, 1.0);
+        }
         self.update_bars();
         true
     }
@@ -271,7 +299,7 @@ impl Anim {
                     *b = 0.15 + 0.45 * wave;
                 }
             }
-            Mode::Polishing => {
+            Mode::Polishing { .. } => {
                 // 一道高光从左往右扫过
                 let t = self.start.elapsed().as_secs_f32();
                 let span = N_BARS as f32 + 6.0;
@@ -297,61 +325,71 @@ impl Anim {
 
         let rgba = |c: [u8; 3], a: u8| [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0, a as f32 / 255.0];
         let (dot, _) = self.palette();
-        let border = if self.shown_mode == Mode::Polishing { rgba(dot, 120) } else { rgba([255, 255, 255], 40) };
+        let border = if self.polishing() { rgba(dot, 120) } else { rgba([255, 255, 255], 40) };
         let r = h / 2.0 - 0.5;
         let capsule = Blob { x0: x + 0.5 + r, x1: x + capsule_w - 0.5 - r, r, fill: rgba(BASE, 235), border };
 
-        let (cancel, confirm) = if self.spread > 0.0 { self.buttons() } else { (false, false) };
-        let (offset, radius) = bud(self.spread);
         let mut buttons = Vec::new();
-        for (part, shown, cx) in [(Part::Cancel, cancel, x - offset * s), (Part::Confirm, confirm, x + capsule_w + offset * s)] {
-            if !shown || radius <= 0.0 {
+        for (part, spread, edge, side) in [(Part::Cancel, self.spread[0], x, -1.0), (self.right, self.spread[1], x + capsule_w, 1.0)] {
+            let (offset, radius) = bud(spread);
+            if radius <= 0.0 {
                 continue;
             }
+            let cx = edge + side * offset * s;
             let hot = self.hot == Some(part);
             let pressed = hot && self.pressed == Some(part);
             let r = (radius * s - 0.5).max(0.0) * if pressed { 0.92 } else { 1.0 };
             let fill = match (part, hot) {
                 (Part::Cancel, true) => [255, 77, 79],
                 (Part::Confirm, true) => [34, 197, 94],
+                (Part::Skip, true) => [217, 119, 6],
                 _ => BASE,
             };
-            buttons.push((part, Blob { x0: cx, x1: cx, r, fill: rgba(fill, 235), border: rgba([255, 255, 255], 40) }));
+            buttons.push((part, spread, Blob { x0: cx, x1: cx, r, fill: rgba(fill, 235), border: rgba([255, 255, 255], 40) }));
         }
-        let blobs: Vec<&Blob> = buttons.iter().map(|(_, b)| b).collect();
+        let blobs: Vec<&Blob> = buttons.iter().map(|(_, _, b)| b).collect();
         draw_body(&mut pm, &capsule, &blobs, GOO * s, s.max(1.0));
 
         let content = self.draw_capsule(false)?;
         pm.draw_pixmap(x as i32, 0, content.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
         // 图标在按钮快要分出来时才出现
-        let icon_alpha = smoothstep(0.45, 0.85, self.spread);
-        if icon_alpha > 0.0 {
-            for (part, b) in &buttons {
-                self.draw_icon(&mut pm, *part, b.x0, h / 2.0, icon_alpha);
+        for (part, spread, b) in &buttons {
+            let alpha = smoothstep(0.45, 0.85, *spread);
+            if alpha > 0.0 {
+                self.draw_icon(&mut pm, *part, b.x0, h / 2.0, alpha);
             }
         }
         Some(pm)
     }
 
-    /// 按钮的图标（取消是 ×，完成是 ✓），白色，不透明度乘 alpha
+    /// 按钮的图标（取消是 ×，完成是 ✓，跳过是 ⏭ 那样的三角加竖线），白色，不透明度乘 alpha
     fn draw_icon(&self, pm: &mut Pixmap, part: Part, cx: f32, cy: f32, alpha: f32) -> Option<()> {
         let (s, a) = (self.scale, alpha);
         let id = Transform::identity();
-        let mut pb = PathBuilder::new();
-        if part == Part::Cancel {
-            let k = 4.5 * s;
-            pb.move_to(cx - k, cy - k);
-            pb.line_to(cx + k, cy + k);
-            pb.move_to(cx + k, cy - k);
-            pb.line_to(cx - k, cy + k);
-        } else {
-            pb.move_to(cx - 5.5 * s, cy + 0.3 * s);
-            pb.line_to(cx - 1.8 * s, cy + 4.0 * s);
-            pb.line_to(cx + 5.5 * s, cy - 4.0 * s);
-        }
-        let icon = pb.finish()?;
+        let white = paint(255, 255, 255, (240.0 * a) as u8);
         let stroke = Stroke { width: 2.0 * s, line_cap: LineCap::Round, line_join: LineJoin::Round, ..Default::default() };
-        pm.stroke_path(&icon, &paint(255, 255, 255, (240.0 * a) as u8), &stroke, id, None);
+        let mut pb = PathBuilder::new();
+        match part {
+            Part::Cancel => {
+                let k = 4.5 * s;
+                pb.move_to(cx - k, cy - k);
+                pb.line_to(cx + k, cy + k);
+                pb.move_to(cx + k, cy - k);
+                pb.line_to(cx - k, cy + k);
+            }
+            Part::Skip => {
+                let triangle = rounded_polygon(&[(cx - 5.2 * s, cy - 5.8 * s), (cx + 3.4 * s, cy), (cx - 5.2 * s, cy + 5.8 * s)], 1.8 * s)?;
+                pm.fill_path(&triangle, &white, FillRule::Winding, id, None);
+                pb.move_to(cx + 5.0 * s, cy - 3.9 * s);
+                pb.line_to(cx + 5.0 * s, cy + 3.9 * s);
+            }
+            _ => {
+                pb.move_to(cx - 5.5 * s, cy + 0.3 * s);
+                pb.line_to(cx - 1.8 * s, cy + 4.0 * s);
+                pb.line_to(cx + 5.5 * s, cy - 4.0 * s);
+            }
+        }
+        pm.stroke_path(&pb.finish()?, &white, &stroke, id, None);
         Some(())
     }
 
@@ -361,7 +399,7 @@ impl Anim {
             Mode::Revising => ([167, 139, 250], [221, 214, 254]),
             Mode::Translating => ([52, 211, 153], [167, 243, 208]),
             Mode::Processing => ([96, 205, 255], [186, 230, 253]),
-            Mode::Polishing => ([251, 191, 36], [253, 230, 138]),
+            Mode::Polishing { .. } => ([251, 191, 36], [253, 230, 138]),
             _ => ([255, 77, 79], [255, 255, 255]),
         }
     }
@@ -373,7 +411,7 @@ impl Anim {
         let mut pm = Pixmap::new(w as u32, h as u32)?;
         let id = Transform::identity();
 
-        let polishing = self.shown_mode == Mode::Polishing;
+        let polishing = self.polishing();
         let t = self.start.elapsed().as_secs_f32();
         let (dot, bar) = self.palette();
 
@@ -529,6 +567,27 @@ fn rounded_rect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
     pb.finish()
 }
 
+/// 圆角多边形：每个角从离顶点 r 处开始转弯
+fn rounded_polygon(points: &[(f32, f32)], r: f32) -> Option<Path> {
+    let toward = |(x, y): (f32, f32), (tx, ty): (f32, f32)| {
+        let k = r / (tx - x).hypot(ty - y);
+        (x + (tx - x) * k, y + (ty - y) * k)
+    };
+    let n = points.len();
+    let mut pb = PathBuilder::new();
+    for (i, &p) in points.iter().enumerate() {
+        let (from, to) = (toward(p, points[(i + n - 1) % n]), toward(p, points[(i + 1) % n]));
+        if i == 0 {
+            pb.move_to(from.0, from.1);
+        } else {
+            pb.line_to(from.0, from.1);
+        }
+        pb.quad_to(p.0, p.1, to.0, to.1);
+    }
+    pb.close();
+    pb.finish()
+}
+
 fn paint(r: u8, g: u8, b: u8, a: u8) -> Paint<'static> {
     let mut p = Paint::default();
     p.set_color_rgba8(r, g, b, a);
@@ -598,8 +657,12 @@ mod tests {
         Anim { shown_mode: mode, scale: 2.0, bars, start, visible: true, alpha: 1.0, ..Anim::new() }
     }
 
+    /// 当前状态（MODE）是全局的，会改它的测试不能同时跑
+    static MODE_TESTS: Mutex<()> = Mutex::new(());
+
     #[test]
     fn buttons_expand_on_hover_and_click() {
+        let _lock = MODE_TESTS.lock().unwrap();
         set(Mode::Recording);
         let mut v = anim(Mode::Recording, [0.0; N_BARS], Instant::now());
         let (cy, cancel_x, confirm_x) = (HEIGHT / 2.0, BUTTON / 2.0, WINDOW_WIDTH - BUTTON / 2.0);
@@ -620,56 +683,149 @@ mod tests {
         // 移出窗口收起
         v.pointer(WINDOW_WIDTH + 20.0, cy, false);
         assert_eq!(v.hit(cancel_x, cy), None);
-        // 识别中只有取消
+        // 识别中只有取消；右边点了没有反应，但也不会点到下面的窗口上
         let mut v = anim(Mode::Processing, [0.0; N_BARS], Instant::now());
-        v.pointer(WINDOW_WIDTH / 2.0, cy, false);
         assert_eq!(v.hit(confirm_x, cy), None);
+        v.pointer(WINDOW_WIDTH / 2.0, cy, false);
+        assert_eq!(v.hit(confirm_x, cy), Some(Part::Capsule));
+        v.pointer(confirm_x, cy, true);
+        assert_eq!(v.pointer(confirm_x, cy, false), None);
         assert_eq!(v.hit(cancel_x, cy), Some(Part::Cancel));
         set(Mode::Hidden);
     }
 
-    /// 手动运行：输出展开了按钮的悬浮条（各状态、鼠标停在完成 / 取消上），看看样子
+    /// 走几帧，让按钮完全分出来（或收回去）
+    fn settle(v: &mut Anim) {
+        for _ in 0..(SPREAD_OUT_MS / FRAME_MS as f32).ceil() as usize {
+            v.frame();
+        }
+    }
+
+    #[test]
+    fn skip_button_only_while_polishing_dictation() {
+        let _lock = MODE_TESTS.lock().unwrap();
+        let (cy, middle, right_x) = (HEIGHT / 2.0, WINDOW_WIDTH / 2.0, WINDOW_WIDTH - BUTTON / 2.0);
+        let polishing = |skippable| {
+            set(Mode::Polishing { skippable });
+            let mut v = anim(Mode::Polishing { skippable }, [0.0; N_BARS], Instant::now());
+            v.pointer(middle, cy, false);
+            settle(&mut v);
+            v
+        };
+        // 整理听写结果：右边是跳过，左边照样是取消
+        let mut v = polishing(true);
+        assert_eq!(v.hit(BUTTON / 2.0, cy), Some(Part::Cancel));
+        assert_eq!(v.pointer(right_x, cy, false), None);
+        assert!(v.over_button());
+        assert_eq!(v.pointer(right_x, cy, true), None);
+        assert_eq!(v.pointer(right_x, cy, false), Some(Part::Skip));
+        // 修订、翻译：不能跳过，右边没有按钮
+        let v = polishing(false);
+        assert_eq!(v.hit(right_x, cy), None);
+        assert_eq!(v.spread, [1.0, 0.0]);
+        set(Mode::Hidden);
+    }
+
+    /// 点完成后鼠标还停在原处：右边的按钮收回、换成跳过再分出来，左边的不动；没完全分出来之前按下不算
+    #[test]
+    fn skip_replaces_confirm_under_the_pointer() {
+        let _lock = MODE_TESTS.lock().unwrap();
+        let (cy, right_x) = (HEIGHT / 2.0, WINDOW_WIDTH - BUTTON / 2.0);
+        let switch = |v: &mut Anim, mode| {
+            set(mode);
+            v.show();
+        };
+        switch(&mut Anim::new(), Mode::Recording);
+        let mut v = anim(Mode::Recording, [0.0; N_BARS], Instant::now());
+        v.pointer(WINDOW_WIDTH / 2.0, cy, false);
+        settle(&mut v);
+        v.pointer(right_x, cy, true);
+        assert_eq!(v.pointer(right_x, cy, false), Some(Part::Confirm));
+        // 识别中：完成收回去
+        switch(&mut v, Mode::Processing);
+        v.frame();
+        assert!(v.spread[1] < 1.0 && v.right == Part::Confirm);
+        settle(&mut v);
+        assert_eq!(v.spread, [1.0, 0.0]);
+        // 开始整理：跳过分出来的途中连点了一下，不算，也不穿透
+        switch(&mut v, Mode::Polishing { skippable: true });
+        v.frame();
+        assert!(v.right == Part::Skip && v.spread[0] == 1.0 && v.spread[1] < 1.0);
+        v.pointer(right_x, cy, true);
+        assert!(!v.over_button() && v.hit(right_x, cy) == Some(Part::Capsule));
+        settle(&mut v);
+        assert_eq!(v.pointer(right_x, cy, false), None);
+        // 分出来之后再点，才是跳过
+        v.pointer(right_x, cy, true);
+        assert_eq!(v.pointer(right_x, cy, false), Some(Part::Skip));
+        set(Mode::Hidden);
+    }
+
+    /// 手动运行：输出展开了按钮的悬浮条（各状态、鼠标停在完成 / 取消 / 跳过上），看看样子
     /// VT_IMG_DIR=… cargo test --lib export_overlay_buttons -- --ignored
     #[test]
     #[ignore]
     fn export_overlay_buttons() {
         let dir = std::path::PathBuf::from(std::env::var("VT_IMG_DIR").unwrap_or_else(|_| "target/readme".into()));
         std::fs::create_dir_all(&dir).unwrap();
+        let _lock = MODE_TESTS.lock().unwrap();
         let speech = [0.18, 0.4, 0.72, 0.95, 0.6, 0.38, 0.82, 1.0, 0.58, 0.3, 0.52, 0.22];
         let cy = HEIGHT / 2.0;
+        let polishing = Mode::Polishing { skippable: true };
         for (name, mode, at) in [
             ("idle", Mode::Recording, None),
             ("hover", Mode::Recording, Some(WINDOW_WIDTH / 2.0)),
             ("confirm", Mode::Recording, Some(WINDOW_WIDTH - BUTTON / 2.0)),
             ("cancel", Mode::Recording, Some(BUTTON / 2.0)),
             ("processing", Mode::Processing, Some(WINDOW_WIDTH / 2.0)),
+            ("polishing", polishing, Some(WINDOW_WIDTH / 2.0)),
+            ("skip", polishing, Some(WINDOW_WIDTH - BUTTON / 2.0)),
         ] {
             set(mode);
             let mut v = anim(mode, speech, Instant::now() - Duration::from_millis(400));
             if let Some(x) = at {
                 v.pointer(WINDOW_WIDTH / 2.0, cy, false);
+                settle(&mut v);
                 v.pointer(x, cy, false);
-                v.spread = 1.0;
             }
             let path = dir.join(format!("overlay-{name}.png"));
             v.draw().unwrap().save_png(&path).unwrap();
             println!("wrote {}", path.display());
         }
-        // 按钮分出来的过程：每帧一行，从上往下
+        // 每帧一行，从上往下
+        let save_sheet = |name: &str, frames: &[Pixmap]| {
+            let mut sheet = Pixmap::new(frames[0].width(), frames.iter().map(Pixmap::height).sum()).unwrap();
+            for (i, frame) in frames.iter().enumerate() {
+                sheet.draw_pixmap(0, (i as u32 * frame.height()) as i32, frame.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+            }
+            let path = dir.join(format!("overlay-{name}.png"));
+            sheet.save_png(&path).unwrap();
+            println!("wrote {}", path.display());
+        };
+        // 按钮分出来的过程
         set(Mode::Recording);
         let mut v = anim(Mode::Recording, speech, Instant::now() - Duration::from_millis(400));
         v.pointer(WINDOW_WIDTH / 2.0, cy, false);
-        let frames = (SPREAD_OUT_MS / FRAME_MS as f32).ceil() as usize + 1;
-        let first = v.draw().unwrap();
-        let mut sheet = Pixmap::new(first.width(), first.height() * frames as u32).unwrap();
-        for i in 0..frames {
-            v.spread = (i as f32 * FRAME_MS as f32 / SPREAD_OUT_MS).min(1.0);
+        let next = |v: &mut Anim| {
             let frame = v.draw().unwrap();
-            sheet.draw_pixmap(0, (i as u32 * frame.height()) as i32, frame.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+            v.frame();
+            frame
+        };
+        let steps = (SPREAD_OUT_MS / FRAME_MS as f32).ceil() as usize + 1;
+        let frames: Vec<Pixmap> = (0..steps).map(|_| next(&mut v)).collect();
+        save_sheet("spread", &frames);
+        // 点了完成、鼠标停在原处：完成收回去，开始整理后跳过从同一处分出来
+        v.pointer(WINDOW_WIDTH - BUTTON / 2.0, cy, false);
+        let mut frames = vec![next(&mut v)];
+        for mode in [Mode::Processing, polishing] {
+            set(mode);
+            v.show();
+            for _ in 0..steps {
+                v.pointer(WINDOW_WIDTH - BUTTON / 2.0, cy, false);
+                frames.push(next(&mut v));
+            }
         }
-        let path = dir.join("overlay-spread.png");
-        sheet.save_png(&path).unwrap();
-        println!("wrote {}", path.display());
+        save_sheet("swap", &frames);
         set(Mode::Hidden);
     }
 
@@ -688,7 +844,7 @@ mod tests {
             ("revising", Mode::Revising, 0.4),
             ("translating", Mode::Translating, 0.4),
             ("transcribing", Mode::Processing, 0.35),
-            ("polishing", Mode::Polishing, 0.6),
+            ("polishing", Mode::Polishing { skippable: true }, 0.6),
         ] {
             let mut v = anim(mode, speech, at(t));
             v.update_bars();
@@ -729,7 +885,7 @@ mod tests {
             ("revising", Mode::Revising, 6.0),
             ("translating", Mode::Translating, 6.0),
             ("transcribing", Mode::Processing, 2.0),
-            ("polishing", Mode::Polishing, 3.0),
+            ("polishing", Mode::Polishing { skippable: true }, 3.0),
         ] {
             let now = Instant::now();
             for i in 0..(secs * FPS) as usize {

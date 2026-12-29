@@ -4,10 +4,10 @@ use crate::config::{Config, LlmSource};
 use serde_json::{json, Value};
 use crate::screen::Shot;
 use crate::vocab::Suspect;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// 内置的输出风格提示词（设置页可自定义）：润色、插入、修订、翻译共用，作为 system 消息发送，
@@ -294,7 +294,12 @@ thread_local! {
     /// 当前线程最近一次成功的 LLM 调用是否走了备用路线：
     /// None = 本次未成功调用 LLM；Some(None) = 用的是第一优先路线；Some(Some(fb)) = 切到了备用路线
     static LAST_FALLBACK: Cell<Option<Option<FallbackNotice>>> = const { Cell::new(None) };
+    /// 当前线程上的请求没人等了（见 wait_unless）：不再继续尝试下一条路线
+    static ABANDONED: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
 }
+
+/// 等 LLM 结果时，隔多久看一次还要不要等
+const WAIT_POLL: Duration = Duration::from_millis(30);
 
 /// 取消进行中的多路线回退（由 controller::cancel 调用）
 pub fn cancel_pending() {
@@ -304,6 +309,42 @@ pub fn cancel_pending() {
 /// 取出当前线程最近一次成功 LLM 调用的回退信息（None 表示本次未成功调用 LLM）
 pub fn take_last_fallback() -> Option<Option<FallbackNotice>> {
     LAST_FALLBACK.with(|c| c.take())
+}
+
+/// 在另一个线程里发 LLM 请求并等它的结果；等的时候 give_up 变成 true（用户点了跳过）就不再等，马上返回 None。
+/// 没人等的请求跑完正在试的那条路线为止，结果丢掉，不再换下一条；只影响这一个请求，和 cancel_pending 不同
+pub fn wait_unless<T: Send + 'static>(
+    give_up: impl Fn() -> bool,
+    request: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Option<Result<T, String>> {
+    let abandoned = Arc::new(AtomicBool::new(false));
+    let (tx, rx) = mpsc::channel();
+    let flag = abandoned.clone();
+    std::thread::spawn(move || {
+        ABANDONED.with(|a| *a.borrow_mut() = Some(flag));
+        let result = request();
+        let _ = tx.send((result, take_last_fallback()));
+    });
+    loop {
+        match rx.recv_timeout(WAIT_POLL) {
+            Ok((result, fallback)) => {
+                // 回退信息记在发请求的线程上，转给调用方所在的线程（见 take_last_fallback）
+                LAST_FALLBACK.with(|c| c.set(fallback));
+                return Some(result);
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) if give_up() => {
+                abandoned.store(true, Ordering::Relaxed);
+                return None;
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Some(Err("the LLM request thread stopped".into())),
+        }
+    }
+}
+
+/// 当前线程上的请求不用再换下一条路线了：开始之后（cancel_at_start 是那时的 CANCEL_SEQ）用户取消了任务，或者跳过后没人等它了
+fn given_up(cancel_at_start: u64) -> bool {
+    CANCEL_SEQ.load(Ordering::Relaxed) != cancel_at_start || ABANDONED.with(|a| a.borrow().as_ref().is_some_and(|a| a.load(Ordering::Relaxed)))
 }
 
 /// 清除全部路线的冷却（例如修改了通用设置或用户手动恢复）
@@ -756,7 +797,7 @@ fn ask(cfg: &Config, system: Option<&str>, prompt: &str, screen: Option<&Shot>) 
         &routes,
         Instant::now,
         &COOLDOWNS,
-        || CANCEL_SEQ.load(Ordering::Relaxed) != cancel_at_start,
+        || given_up(cancel_at_start),
         |src| ask_source(src, cfg, system, prompt, screen),
     );
     if result.is_ok() {
@@ -1390,5 +1431,50 @@ NOTE:"), "{p}");
         });
         assert_eq!(res.unwrap_err(), "canceled");
         assert_eq!(tried, [LlmSource::Claude]);
+    }
+
+    /// 等 LLM 整理时点了跳过：不等请求结束就返回；没人等的请求试完当前路线就停，不再换下一条
+    #[test]
+    fn stops_waiting_when_skipped() {
+        let (started, skip) = mpsc::channel();
+        let (fail, failed) = mpsc::channel::<()>();
+        let (done, outcome) = mpsc::channel();
+        // 第一条路线开始后点跳过；这条路线要到跳过之后才失败
+        let result = wait_unless(
+            || skip.try_recv().is_ok(),
+            move || {
+                let cancel_at_start = CANCEL_SEQ.load(Ordering::Relaxed);
+                let mut tried = Vec::new();
+                let (res, _) = ask_with_runner(&[LlmSource::Claude, LlmSource::Codex], Instant::now, &Mutex::new(None), || given_up(cancel_at_start), |src| {
+                    tried.push(src);
+                    started.send(()).unwrap();
+                    failed.recv().unwrap();
+                    Err(CallError { kind: FailureKind::Transient, message: "timed out".into(), retry_after: None })
+                });
+                done.send((tried, res.clone())).unwrap();
+                res
+            },
+        );
+        assert_eq!(result, None);
+        fail.send(()).unwrap();
+        let (tried, res) = outcome.recv().unwrap();
+        assert_eq!(tried, [LlmSource::Claude]);
+        assert_eq!(res.unwrap_err(), "canceled");
+    }
+
+    /// 没跳过：结果照常返回，换了备用路线的信息也转给等结果的线程
+    #[test]
+    fn waits_for_the_answer_when_not_skipped() {
+        let fallback = Some(FallbackNotice { from: LlmSource::Claude, to: LlmSource::Codex });
+        let answer = wait_unless(
+            || false,
+            move || {
+                std::thread::sleep(WAIT_POLL * 3);
+                LAST_FALLBACK.with(|c| c.set(Some(fallback)));
+                Ok("polished")
+            },
+        );
+        assert_eq!(answer, Some(Ok("polished")));
+        assert_eq!(take_last_fallback(), Some(fallback));
     }
 }

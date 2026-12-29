@@ -23,7 +23,7 @@ impl From<bool> for Typable {
 }
 
 /// 光标前后的文字（光标处有选中内容时，不含选中部分：粘贴会替换掉它）
-#[derive(Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct CaretContext {
     pub before: String,
     pub after: String,

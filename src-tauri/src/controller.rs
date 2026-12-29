@@ -87,6 +87,8 @@ pub struct Controller {
     rev: Mutex<RevState>,
     /// 每次取消加一
     epoch: AtomicU64,
+    /// 每次点跳过加一：正在等 LLM 整理的听写据此知道不用等了（见 polish_step）
+    skips: AtomicU64,
     /// 进行中的任务数
     in_flight: AtomicUsize,
     /// 连着的几次短语音：(出结果的时间, 识别结果)，最近的在最后（见 earlier_attempts）
@@ -104,6 +106,7 @@ impl Controller {
             rec: Mutex::default(),
             rev: Mutex::default(),
             epoch: AtomicU64::new(0),
+            skips: AtomicU64::new(0),
             in_flight: AtomicUsize::new(0),
             recent_short: Mutex::default(),
             last_fallback: Mutex::default(),
@@ -297,6 +300,9 @@ impl Controller {
                             // 正在录音时 toggle 就是结束录音（普通录音和翻译录音都是）
                             thread::spawn(move || me2.toggle_recording(false));
                         }
+                    }
+                    HotkeyEvent::Skip => {
+                        me.skips.fetch_add(1, Ordering::SeqCst);
                     }
                     HotkeyEvent::Dismiss => {
                         result_card::close(&me.app);
@@ -539,7 +545,7 @@ impl Controller {
             sound::play(Cue::Error);
             view.error = tr("翻译要用到 LLM：请先在设置的「LLM 润色与修订」里配置", "Translation uses the LLM: set it up under Settings → LLM polish & edit first", "翻訳には LLM を使います。先に設定の「LLM による整形と修正」で設定してください").into();
         } else {
-            overlay::set(Mode::Polishing);
+            overlay::set(Mode::Polishing { skippable: false });
             match llm::translate_text(&text, &language, &found.terms, shot, cfg) {
                 Ok(t) if !t.trim().is_empty() => {
                     if task.canceled() {
@@ -650,6 +656,19 @@ impl Controller {
         found
     }
 
+    /// 用 LLM 整理听写结果的一步（润色、按上下文插入、词库检查）：悬浮条变成金色，鼠标移上去右边有跳过按钮。
+    /// 用户点了跳过就不再等，返回 None，由调用方直接输出听写原文；悬浮条马上收起，不等文字输出
+    fn polish_step<T: Send + 'static>(&self, request: impl FnOnce() -> Result<T, String> + Send + 'static) -> Option<Result<T, String>> {
+        let skips = self.skips.load(Ordering::SeqCst);
+        overlay::set(Mode::Polishing { skippable: true });
+        let result = llm::wait_unless(|| self.skips.load(Ordering::SeqCst) != skips, request);
+        if result.is_none() {
+            log::info!("LLM step skipped by the user, using the transcript as is");
+            self.finish_overlay();
+        }
+        result
+    }
+
     /// 不走 LLM 润色 / 插入时的词库纠正：只把读音高度吻合的地方（见 vocab::Suspect::strong）交给 LLM 逐处判断，
     /// 只改它判定为识别错误的。返回结果和 LLM 判断过的地方；没有这样的地方时不调用 LLM，原样返回
     fn check_strong(&self, text: String, found: &vocab::Found, cfg: &Config) -> (String, Vec<vocab::Suspect>) {
@@ -657,9 +676,15 @@ impl Controller {
         if suspects.is_empty() {
             return (text, Vec::new());
         }
-        overlay::set(Mode::Polishing);
         let started = Instant::now();
-        match llm::check_spots(&text, &suspects, cfg) {
+        let request = {
+            let (text, suspects, cfg) = (text.clone(), suspects.clone(), cfg.clone());
+            move || llm::check_spots(&text, &suspects, &cfg)
+        };
+        let Some(result) = self.polish_step(request) else {
+            return (text, Vec::new());
+        };
+        match result {
             Ok(choices) => {
                 let verdicts: Vec<String> = suspects
                     .iter()
@@ -743,8 +768,14 @@ impl Controller {
             }
             log::info!("Repeated short dictation ({why}): inserting with the LLM, {} earlier attempt(s)", earlier.len());
         }
-        overlay::set(Mode::Polishing);
-        match llm::insert_text(&text, &ctx.before, &ctx.after, earlier, &found.terms, shot, cfg) {
+        let request = {
+            let (text, ctx, earlier, terms, shot, cfg) = (text.clone(), ctx.clone(), earlier.to_vec(), found.terms.clone(), shot.cloned(), cfg.clone());
+            move || llm::insert_text(&text, &ctx.before, &ctx.after, &earlier, &terms, shot.as_ref(), &cfg)
+        };
+        let Some(result) = self.polish_step(request) else {
+            return (llm::fit_spacing(text.trim(), &ctx.before, &ctx.after), Vec::new());
+        };
+        match result {
             Ok(fragment) => {
                 log::info!("Insert in context: {fragment}");
                 (fragment, found.suspects.clone())
@@ -779,8 +810,14 @@ impl Controller {
             }
             log::info!("Repeated short dictation ({why}): polishing, {} earlier attempt(s)", earlier.len());
         }
-        overlay::set(Mode::Polishing);
-        match llm::polish_text(&text, earlier, &found.terms, shot, cfg) {
+        let request = {
+            let (text, earlier, terms, shot, cfg) = (text.clone(), earlier.to_vec(), found.terms.clone(), shot.cloned(), cfg.clone());
+            move || llm::polish_text(&text, &earlier, &terms, shot.as_ref(), &cfg)
+        };
+        let Some(result) = self.polish_step(request) else {
+            return (text, Vec::new());
+        };
+        match result {
             Ok(p) if !p.is_empty() && p != text => {
                 log::info!("Polished: {p}");
                 (p, found.suspects.clone())
@@ -877,7 +914,7 @@ impl Controller {
             }
             log::info!("Revision instruction: {instruction}");
             let found = self.find_terms(&instruction, &cfg);
-            overlay::set(Mode::Polishing);
+            overlay::set(Mode::Polishing { skippable: false });
             let shot = shot.and_then(screen::Pending::take);
             let revised = llm::revise_text(&selected, &instruction, &found.terms, shot.as_ref(), &cfg)?;
             if canceled() {
